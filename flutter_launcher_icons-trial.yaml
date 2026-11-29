@@ -1,5 +1,0 @@
-# The Cafe Bazaar trial version's launcher icon: the app's icon with a
-# «آزمایشی» band (CI: dart run flutter_launcher_icons -f flutter_launcher_icons-trial.yaml).
-flutter_launcher_icons:
-  android: true
-  image_path: "assets/icon/icon_trial.png"

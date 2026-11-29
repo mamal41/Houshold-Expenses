@@ -268,7 +268,14 @@ jobs:
       - name: Get dependencies
         run: flutter pub get
       - name: Generate custom launcher icon
-        run: dart run flutter_launcher_icons
+        run: |
+          # The icon must really be replaced (a flutter_launcher_icons-*.yaml
+          # file in the root once sent it elsewhere, leaving Flutter's).
+          ICON=android/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
+          before=$(md5sum "$ICON" | cut -d' ' -f1)
+          dart run flutter_launcher_icons
+          after=$(md5sum "$ICON" | cut -d' ' -f1)
+          if [ "$before" = "$after" ]; then echo "::error::the launcher icon was not replaced"; exit 1; fi
       - name: Patch file_picker compileSdk to 36 (AGP 9 requires >=36)
         run: |
           shopt -s nullglob
@@ -401,7 +408,11 @@ jobs:
           sed -i 's/"com\.personalfinance\.personal_finance\.bazaar"/"com.personalfinance.personal_finance.bazaar.trial"/' android/app/build.gradle*
           grep -n 'applicationId' android/app/build.gradle*
           grep -q 'personal_finance.bazaar.trial' android/app/build.gradle*
-          dart run flutter_launcher_icons -f flutter_launcher_icons-trial.yaml
+          ICON=android/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
+          before=$(md5sum "$ICON" | cut -d' ' -f1)
+          dart run flutter_launcher_icons -f launcher_icons_trial.yaml
+          after=$(md5sum "$ICON" | cut -d' ' -f1)
+          if [ "$before" = "$after" ]; then echo "::error::the trial launcher icon was not set"; exit 1; fi
           flutter build apk --release --no-tree-shake-icons \
             --build-name=1.0.${{ github.run_number }} --build-number=${{ github.run_number }} \
             --dart-define=BAZAAR=true --dart-define=BAZAAR_TRIAL=true --dart-define=BAZAAR_BUILD=${{ github.run_number }}
