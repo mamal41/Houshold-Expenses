@@ -26,9 +26,14 @@ import 'package:local_auth/local_auth.dart';
 import 'package:excel/excel.dart' as xls;
 import 'package:share_plus/share_plus.dart';
 import 'package:image/image.dart' as img;
+import 'release_notes.dart';
 import 'sync.dart';
+import 'trial.dart';
 import 'ui_translations.dart';
 import 'updater.dart';
+
+export 'release_notes.dart';
+export 'trial.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -62,11 +67,17 @@ void main() async {
     } catch (_) {}
   }
 
+  // Before anything is written on a new install.
+  await safely(() async => usedBeforeThisStart = await Store.hasAnyData());
+  // The trial version's state, before the reminders are planned.
+  await safely(() => Entitlements.load());
   await safely(() => NotificationService.instance.init());
   await safely(() async => currentLanguage.value = await Store.loadLanguage());
   await safely(() async => languageChosen = await Store.hasChosenLanguage());
   await safely(() async => currentThemeMode.value = await Store.loadThemeMode());
   await safely(() async => currentCalendarSystem.value = await Store.loadCalendarSystem());
+  // A backup handed over from another app while this one runs.
+  startIncomingBackups();
   runApp(const MoneyApp());
 }
 
@@ -1935,11 +1946,20 @@ class NotificationService {
   final _plugin = FlutterLocalNotificationsPlugin();
   bool _initialized = false;
 
+  /// Tests run the Android notifications on the test machine.
+  @visibleForTesting
+  static bool debugAndroid = false;
+
+  /// Tests plan the reminders themselves ([replan]) instead of after each
+  /// save.
+  @visibleForTesting
+  static bool autoReplan = true;
+
   Future<void> init() async {
     if (_initialized) return;
     // Reminders are a phone feature; on Windows every call below is a no-op
     // (_initialized stays false).
-    if (!Platform.isAndroid) return;
+    if (!Platform.isAndroid && !debugAndroid) return;
     tz_data.initializeTimeZones();
     const androidInit = AndroidInitializationSettings('@mipmap/ic_launcher');
     await _plugin.initialize(
@@ -1975,52 +1995,167 @@ class NotificationService {
 
   bool _rescheduled = false;
 
-  /// Schedules every reminder again from the saved transactions, once per
-  /// app start: reminders set before this fix never fired, and only the next
-  /// few installments are scheduled at a time (Android allows an app at most
-  /// 500 pending alarms), so later ones are added as time moves on.
+  /// Plans every reminder again from the saved data, once per app start: only
+  /// the next few payments of each series are scheduled at a time (Android
+  /// allows an app at most 500 pending alarms), so later ones are added as
+  /// time moves on. Every reminder is handed to Android again (alarms can be
+  /// lost, e.g. when the app was force-stopped).
   Future<void> rescheduleAll() async {
     if (_rescheduled || !_initialized) return;
     _rescheduled = true;
+    // best effort; the next app start tries again
+    if (!await replan(full: true)) _rescheduled = false;
+  }
+
+  Timer? _replanDebounce;
+  Future<bool>? _replanRun;
+
+  /// [replan] shortly after the saved data changed - an edit, a sync from
+  /// the other device, a restored backup - several changes in a row causing
+  /// a single run. (Reminders set on the computer are scheduled on the phone
+  /// as soon as they arrive, not only at the next app start.)
+  void replanSoon() {
+    if (!_initialized || !autoReplan) return;
+    _replanDebounce?.cancel();
+    _replanDebounce = Timer(const Duration(seconds: 2), () => unawaited(replan()));
+  }
+
+  /// Brings the pending reminders in line with the saved data: the coming
+  /// payments of recurring transactions, the return deadlines of bought items
+  /// and the trial version's own notices. Only what changed is handed to
+  /// Android (saving one transaction touches only its own reminders), unless
+  /// [full]. Returns whether it went through.
+  Future<bool> replan({bool full = false}) async {
+    if (!_initialized) return false;
+    while (_replanRun != null) {
+      await _replanRun;
+    }
+    final run = _replan(full);
+    _replanRun = run;
     try {
-      final pending = await _plugin.pendingNotificationRequests();
-      await Future.wait(pending.map((p) => _plugin.cancel(p.id)));
-      final tx = await Store.loadConfirmedTransactions();
-      final categories = await Store.loadCategories();
-      for (final t in tx) {
-        if (!t.notifyEnabled || !t.isRecurring) continue;
-        final name = categories.where((c) => c.id == t.categoryId).firstOrNull?.name ?? loc('یادآوری');
-        await scheduleForTransaction(t, name, alreadyCancelled: true);
-      }
-      await scheduleReturnReminders();
-    } catch (_) {
-      // best effort; the next app start tries again
-      _rescheduled = false;
+      return await run;
+    } finally {
+      _replanRun = null;
     }
   }
 
-  /// Shows an immediate (not scheduled) notification, e.g. for a budget
-  /// goal threshold that was just crossed.
-  Future<void> showNow(int id, String title, String body, {String? payload}) async {
-    if (!_initialized) return;
-    final details = NotificationDetails(
-      android: AndroidNotificationDetails('budget_goals', loc('اهداف هزینه'), importance: Importance.high, priority: Priority.high),
-    );
-    await _plugin.show(id, title, body, details, payload: payload);
+  static const _planKey = 'reminder_plan_v1';
+
+  Future<bool> _replan(bool full) async {
+    try {
+      final tx = await Store.loadConfirmedTransactions();
+      final categories = await Store.loadCategories();
+      final now = DateTime.now();
+      final plan = <PlannedReminder>[];
+      for (final t in tx) {
+        if (!t.notifyEnabled || !t.isRecurring) continue;
+        final name = categories.where((c) => c.id == t.categoryId).firstOrNull?.name ?? loc('یادآوری');
+        plan.addAll(recurringReminders(t, name, now));
+      }
+      final returns = returnReminders(tx, now);
+      plan.addAll(returns);
+      plan.addAll(Entitlements.notices(now));
+      final wanted = limitReminders(arrangeReminders(plan));
+      final next = {for (final r in wanted) '${r.id}': r.signature};
+      final sp = await SharedPreferences.getInstance();
+      var last = const <String, dynamic>{};
+      try {
+        last = (jsonDecode(sp.getString(_planKey) ?? '{}') as Map).cast<String, dynamic>();
+      } catch (_) {}
+      final pending = {for (final p in await _plugin.pendingNotificationRequests()) p.id};
+      await Future.wait([
+        for (final id in pending)
+          if (!next.containsKey('$id')) _plugin.cancel(id),
+        for (final r in wanted)
+          if (full || !pending.contains(r.id) || last['${r.id}'] != next['${r.id}']) _schedule(r),
+      ]);
+      await sp.setString(_planKey, jsonEncode(next));
+      // A deadline reminded of by a scheduled reminder isn't reminded of a
+      // second time when the app is opened ([checkReturnDeadlines]).
+      final notifyState = await Store.loadReturnNotifyState();
+      var stateChanged = false;
+      for (final r in returns) {
+        if (notifyState.add(r.key!)) stateChanged = true;
+      }
+      if (stateChanged) await Store.saveReturnNotifyState(notifyState);
+      return true;
+    } catch (_) {
+      return false;
+    }
   }
 
-  int _idFor(String txId, int slot) => (txId.hashCode & 0xffff) * 1000 + slot;
+  Future<void> _schedule(PlannedReminder r) => _plugin.zonedSchedule(
+        r.id,
+        r.title,
+        r.body,
+        _asTZDateTime(r.when),
+        _details(r.channel),
+        androidScheduleMode: AndroidScheduleMode.inexactAllowWhileIdle,
+        uiLocalNotificationDateInterpretation: UILocalNotificationDateInterpretation.absoluteTime,
+        payload: r.payload, // tapping it opens the transaction
+      );
+
+  /// The Android channel of each kind of reminder (each can be turned off on
+  /// its own in the phone's settings).
+  static NotificationDetails _details(String channel) {
+    final (String name, String? description) = switch (channel) {
+      'recurring_due' => (loc('یادآوری تراکنش‌های تکرارشونده'), loc('یادآوری قبل از سررسیدهای یک تراکنش تکرارشونده')),
+      'return_deadlines' => (loc('مهلت مرجوعی کالا'), loc('یادآوری دو روز قبل از پایان مهلت مرجوعی')),
+      'spending_alerts' => (loc('هزینه‌ی غیرعادی'), loc('وقتی هزینه‌ی یک دسته خیلی بیشتر از معمول است')),
+      'reminder_summary' => (loc('یادآوری‌های خلاصه'), loc('روزی یک یادآوری کوتاه، بدون جزئیات')),
+      'app_notices' => (loc('پیام‌های برنامه'), loc('پایان دوره‌ی آزمایشی و تغییر یادآوری‌ها')),
+      _ => (loc('اهداف هزینه'), null),
+    };
+    return NotificationDetails(
+      android: AndroidNotificationDetails(channel, name, channelDescription: description, importance: Importance.high, priority: Priority.high),
+    );
+  }
+
+  /// Shows a notification right away (e.g. a budget goal just crossed). In
+  /// the trial version once its six months of full reminders are over: the
+  /// short reminder instead (no details; a tap opens the app), at most one a
+  /// day.
+  Future<void> showNow(int id, String title, String body, {String? payload, String channel = 'budget_goals'}) async {
+    if (!_initialized) return;
+    if (!Entitlements.fullReminders) {
+      if (!Entitlements.teasersOn) return;
+      final sp = await SharedPreferences.getInstance();
+      final today = DateUtils.dateOnly(DateTime.now());
+      final day = today.toIso8601String();
+      // Not when today already had one (or has one coming).
+      if (sp.getString('teaser_shown_day') == day) return;
+      try {
+        if ((jsonDecode(sp.getString(_planKey) ?? '{}') as Map).containsKey('${teaserIdFor(today)}')) return;
+      } catch (_) {}
+      await sp.setString('teaser_shown_day', day);
+      await _plugin.show(teaserIdFor(today), loc('یادآوری'), teaserBody(1, payments: false), _details('reminder_summary'));
+      return;
+    }
+    await _plugin.show(id, title, body, _details(channel), payload: payload);
+  }
+
+  /// The id of a recurring transaction's reminder: slots 0/1 its last two
+  /// payments, 2.. the next ones.
+  static int idFor(String txId, int slot) => (txId.hashCode & 0xffff) * 1000 + slot;
+
+  // Return-deadline reminders, the short daily reminders and the app's
+  // notices use their own id ranges, above every id [idFor] can produce.
+  static const _returnIdBase = 100000000;
+  static int returnIdFor(String key) => _returnIdBase + (key.hashCode & 0xffffff);
+  static const _teaserIdBase = 200000000;
+  static int teaserIdFor(DateTime day) => _teaserIdBase + ((day.difference(DateTime(2020)).inHours / 24).round() % 100000);
+  static const noticeIdBase = 300000000;
 
   Future<void> cancelForTransaction(String txId) async {
     // slot 0/1 = second-to-last/last reminders, slots 2..201 = optional
-    // per-installment reminders (capped at 200 upcoming installments).
+    // per-installment reminders.
     // Firing 202 cancel calls over the platform channel on every save
     // (even for transactions that never had a reminder) noticeably froze
     // the app for a few seconds, especially on older phones - so ask once
     // which reminders are actually pending and cancel only this
     // transaction's.
     if (!_initialized) return;
-    final ids = {for (var slot = 0; slot < 202; slot++) _idFor(txId, slot)};
+    final ids = {for (var slot = 0; slot < 202; slot++) idFor(txId, slot)};
     List<PendingNotificationRequest> pending;
     try {
       pending = await _plugin.pendingNotificationRequests();
@@ -2043,160 +2178,170 @@ class NotificationService {
     return tz.TZDateTime.now(tz.UTC).add(delay);
   }
 
+  /// Schedules [t]'s reminders right away when it is saved (and cancels its
+  /// old ones); [replanSoon], which follows every save, then checks them
+  /// against everything else. In the trial version, where the reminders of a
+  /// day may be summed up into one, only that check is made.
   Future<void> scheduleForTransaction(Transaction t, String categoryName, {bool alreadyCancelled = false}) async {
-    if (!alreadyCancelled) await cancelForTransaction(t.id);
-    if (!t.notifyEnabled) return;
-    final occurrences = computeRecurrenceOccurrences(t);
-    if (occurrences.isEmpty) return;
-    final now = DateTime.now();
-    final body = t.notifyMessage.trim().isNotEmpty ? t.notifyMessage.trim() : loc('سررسید این تراکنش تکرارشونده نزدیک است.');
-    final details = NotificationDetails(
-      android: AndroidNotificationDetails(
-        'recurring_due',
-        loc('یادآوری تراکنش‌های تکرارشونده'),
-        channelDescription: loc('یادآوری قبل از سررسیدهای یک تراکنش تکرارشونده'),
-        importance: Importance.high,
-        priority: Priority.high,
-      ),
-    );
-    final targets = <int, DateTime>{};
-    final unlimited = t.installments == null && t.recurrenceEndDate == null;
-    if (t.notifyLastTwoEnabled && !unlimited) {
-      if (occurrences.length >= 2) targets[0] = occurrences[occurrences.length - 2];
-      targets[1] = occurrences.last;
+    if (!_initialized) return;
+    if (Entitlements.isTrial) {
+      replanSoon();
+      return;
     }
-    final scheduleCalls = <Future<void>>[];
-    for (final entry in targets.entries) {
-      final when = DateTime(entry.value.year, entry.value.month, entry.value.day, 9).subtract(const Duration(days: 1));
+    if (!alreadyCancelled) await cancelForTransaction(t.id);
+    // All the schedule calls in parallel instead of one after the other -
+    // awaiting each made saving a recurring transaction feel slow.
+    await Future.wait(recurringReminders(t, categoryName, DateTime.now()).map(_schedule));
+  }
+}
+
+/// A reminder the app would show at [when] (local time).
+class PlannedReminder {
+  final int id;
+  final DateTime when;
+  final String title;
+  final String body;
+  final String? payload; // the transaction a tap opens
+  final String channel;
+  final String? key; // a return deadline's (see returnReminderKey)
+  const PlannedReminder({
+    required this.id,
+    required this.when,
+    required this.title,
+    required this.body,
+    this.payload,
+    required this.channel,
+    this.key,
+  });
+
+  /// Changes whenever the reminder would look different or come at another
+  /// moment (also after a change of the phone's time zone).
+  String get signature => '${when.millisecondsSinceEpoch}|$channel|$title|$body|${payload ?? ''}';
+}
+
+/// The earliest [max] reminders of [plan] (the app's own notices always):
+/// Android allows an app 500 pending alarms. The later ones are scheduled
+/// as time moves on.
+List<PlannedReminder> limitReminders(List<PlannedReminder> plan, {int max = 400}) {
+  if (plan.length <= max) return plan;
+  final notices = plan.where((p) => p.channel == 'app_notices').toList();
+  final rest = plan.where((p) => p.channel != 'app_notices').toList()..sort((a, b) => a.when.compareTo(b.when));
+  return [...notices, ...rest.take(max - notices.length)];
+}
+
+/// The coming reminders of recurring transaction [t] (with [categoryName] as
+/// their title): a day before each of its last two payments when that was
+/// asked for, and [Transaction.notifyDaysBeforeEach] days before each of its
+/// next five payments.
+List<PlannedReminder> recurringReminders(Transaction t, String categoryName, DateTime now) {
+  if (!t.notifyEnabled || !t.isRecurring) return const [];
+  final occurrences = computeRecurrenceOccurrences(t);
+  if (occurrences.isEmpty) return const [];
+  final out = <PlannedReminder>[];
+  final note = t.notifyMessage.trim();
+  final unlimited = t.installments == null && t.recurrenceEndDate == null;
+  if (t.notifyLastTwoEnabled && !unlimited) {
+    final lastTwo = {if (occurrences.length >= 2) 0: occurrences[occurrences.length - 2], 1: occurrences.last};
+    for (final e in lastTwo.entries) {
+      final when = DateTime(e.value.year, e.value.month, e.value.day - 1, 9);
       if (!when.isAfter(now)) continue;
-      scheduleCalls.add(_plugin.zonedSchedule(
-        _idFor(t.id, entry.key),
-        categoryName,
-        body,
-        _asTZDateTime(when),
-        details,
-        androidScheduleMode: AndroidScheduleMode.inexactAllowWhileIdle,
-        uiLocalNotificationDateInterpretation: UILocalNotificationDateInterpretation.absoluteTime,
-        payload: t.id, // tapping it opens the transaction
+      out.add(PlannedReminder(
+        id: NotificationService.idFor(t.id, e.key),
+        when: when,
+        title: categoryName,
+        body: note.isNotEmpty ? note : loc('سررسید این تراکنش تکرارشونده نزدیک است.'),
+        payload: t.id,
+        channel: 'recurring_due',
       ));
     }
-    final days = t.notifyDaysBeforeEach;
-    if (days != null && days > 0) {
-      final capped = occurrences;
-      var scheduled = 0;
-      for (var i = 0; i < capped.length; i++) {
-        final due = capped[i];
-        final when = DateTime(due.year, due.month, due.day, 9).subtract(Duration(days: days));
-        if (!when.isAfter(now)) continue;
-        // Only the next few; the rest are scheduled on later app starts.
-        if (++scheduled > 3) break;
-        scheduleCalls.add(_plugin.zonedSchedule(
-          _idFor(t.id, 2 + i),
-          categoryName,
-          locf('{0} روز تا سررسید این قسط ({1}){2}', [days, (formatDate(due)), (t.notifyMessage.trim().isNotEmpty ? ' • ${t.notifyMessage.trim()}' : '')]),
-          _asTZDateTime(when),
-          details,
-          androidScheduleMode: AndroidScheduleMode.inexactAllowWhileIdle,
-          uiLocalNotificationDateInterpretation: UILocalNotificationDateInterpretation.absoluteTime,
-          payload: t.id,
-        ));
-      }
-    }
-    // Fire all the schedule calls in parallel instead of awaiting each one
-    // sequentially - this is what made saving a recurring transaction with
-    // per-installment reminders feel slow.
-    await Future.wait(scheduleCalls);
   }
-
-  // Return-deadline reminders use their own id range, above every id
-  // [_idFor] can produce.
-  static const _returnIdBase = 100000000;
-  static int _returnIdFor(String key) => _returnIdBase + (key.hashCode & 0xffffff);
-
-  Timer? _returnDebounce;
-  Future<void>? _returnRun;
-
-  /// [scheduleReturnReminders] shortly after the saved transactions change
-  /// (several saves in a row cause a single run).
-  void scheduleReturnRemindersSoon() {
-    if (!_initialized) return;
-    _returnDebounce?.cancel();
-    _returnDebounce = Timer(const Duration(seconds: 2), () => unawaited(scheduleReturnReminders()));
-  }
-
-  /// Schedules a reminder at 9:00 two days before the last day an item can
-  /// be returned, for every item of every saved transaction; tapping it
-  /// opens the transaction. Reminders of items that changed or were removed
-  /// are cancelled. A deadline already closer than that is reminded of when
-  /// the app is opened ([checkReturnDeadlines]).
-  Future<void> scheduleReturnReminders() async {
-    if (!_initialized) return;
-    while (_returnRun != null) {
-      await _returnRun;
-    }
-    final run = _scheduleReturnReminders();
-    _returnRun = run;
-    try {
-      await run;
-    } finally {
-      _returnRun = null;
+  final days = t.notifyDaysBeforeEach;
+  if (days != null && days > 0) {
+    var count = 0;
+    for (final due in occurrences) {
+      final when = DateTime(due.year, due.month, due.day - days, 9);
+      if (!when.isAfter(now)) continue;
+      // Only the next few; the rest are scheduled later, as time moves on.
+      if (count == 5) break;
+      out.add(PlannedReminder(
+        id: NotificationService.idFor(t.id, 2 + count++),
+        when: when,
+        title: categoryName,
+        body: locf('{0} روز تا سررسید این قسط ({1}){2}', [days, formatDate(due), note.isNotEmpty ? ' • $note' : '']),
+        payload: t.id,
+        channel: 'recurring_due',
+      ));
     }
   }
+  return out;
+}
 
-  Future<void> _scheduleReturnReminders() async {
-    try {
-      final tx = await Store.loadConfirmedTransactions();
-      final notifyState = await Store.loadReturnNotifyState();
-      final now = DateTime.now();
-      final details = NotificationDetails(
-        android: AndroidNotificationDetails(
-          'return_deadlines',
-          loc('مهلت مرجوعی کالا'),
-          channelDescription: loc('یادآوری دو روز قبل از پایان مهلت مرجوعی'),
-          importance: Importance.high,
-          priority: Priority.high,
-        ),
-      );
-      final wanted = <int>{};
-      final calls = <Future<void>>[];
-      var stateChanged = false;
-      for (final t in tx) {
-        for (var i = 0; i < t.items.length; i++) {
-          final item = t.items[i];
-          final until = item.returnUntil;
-          if (until == null) continue;
-          final day = DateTime(until.year, until.month, until.day);
-          final when = DateTime(day.year, day.month, day.day - 2, 9);
-          if (!when.isAfter(now)) continue;
-          final key = returnReminderKey(t.id, i, day);
-          final id = _returnIdFor(key);
-          wanted.add(id);
-          // Marked as reminded already: the scheduled reminder covers it,
-          // so opening the app later doesn't remind a second time.
-          if (notifyState.add(key)) stateChanged = true;
-          final shop = t.merchant.trim().isEmpty ? '' : ' (${t.merchant.trim()})';
-          calls.add(_plugin.zonedSchedule(
-            id,
-            loc('مهلت مرجوعی نزدیک است'),
-            locf('{0} تا {1} امکان مرجوع کردن دارد.', ['${item.name}$shop', formatDate(day)]),
-            _asTZDateTime(when),
-            details,
-            androidScheduleMode: AndroidScheduleMode.inexactAllowWhileIdle,
-            uiLocalNotificationDateInterpretation: UILocalNotificationDateInterpretation.absoluteTime,
-            payload: t.id,
-          ));
-        }
-      }
-      final pending = await _plugin.pendingNotificationRequests();
-      for (final p in pending) {
-        if (p.id >= _returnIdBase && p.id < _returnIdBase + 0x1000000 && !wanted.contains(p.id)) calls.add(_plugin.cancel(p.id));
-      }
-      await Future.wait(calls);
-      if (stateChanged) await Store.saveReturnNotifyState(notifyState);
-    } catch (_) {
-      // best effort - the next save or app start tries again
+/// A reminder at 9:00 two days before the last day each bought item can be
+/// returned (a deadline already closer than that is reminded of when the app
+/// is opened, see [checkReturnDeadlines]).
+List<PlannedReminder> returnReminders(List<Transaction> tx, DateTime now) {
+  final out = <PlannedReminder>[];
+  for (final t in tx) {
+    for (var i = 0; i < t.items.length; i++) {
+      final until = t.items[i].returnUntil;
+      if (until == null) continue;
+      final day = DateTime(until.year, until.month, until.day);
+      final when = DateTime(day.year, day.month, day.day - 2, 9);
+      if (!when.isAfter(now)) continue;
+      final key = returnReminderKey(t.id, i, day);
+      final shop = t.merchant.trim().isEmpty ? '' : ' (${t.merchant.trim()})';
+      out.add(PlannedReminder(
+        id: NotificationService.returnIdFor(key),
+        when: when,
+        title: loc('مهلت مرجوعی نزدیک است'),
+        body: locf('{0} تا {1} امکان مرجوع کردن دارد.', ['${t.items[i].name}$shop', formatDate(day)]),
+        payload: t.id,
+        channel: 'return_deadlines',
+        key: key,
+      ));
     }
   }
+  return out;
+}
+
+/// The short daily reminder's text: [count] reminders that day, all of
+/// them payments or not.
+String teaserBody(int count, {required bool payments}) => switch ((count == 1, payments)) {
+      (true, true) => loc('یک پرداخت در پیش دارید؛ جزئیات را در برنامه ببینید. نمایش نام و مبلغ در خود اعلان، در نسخه‌ی کامل.'),
+      (false, true) => locf('{0} پرداخت در پیش دارید؛ جزئیات را در برنامه ببینید. نمایش نام و مبلغ در خود اعلان، در نسخه‌ی کامل.', [persianDigits('$count')]),
+      (true, false) => loc('یک یادآوری دارید؛ جزئیات را در برنامه ببینید. نمایش جزئیات در خود اعلان، در نسخه‌ی کامل.'),
+      (false, false) => locf('{0} یادآوری دارید؛ جزئیات را در برنامه ببینید. نمایش جزئیات در خود اعلان، در نسخه‌ی کامل.', [persianDigits('$count')]),
+    };
+
+/// What is actually scheduled: [plan] as it is - or, in the trial version
+/// once its six months of full reminders are over, a single short reminder
+/// on each day that has any, in place of them (no names or amounts; a tap
+/// just opens the app), unless the person turned those off.
+List<PlannedReminder> arrangeReminders(List<PlannedReminder> plan) {
+  final from = Entitlements.teaserFrom;
+  if (from == null) return plan;
+  final out = <PlannedReminder>[];
+  final byDay = <DateTime, List<PlannedReminder>>{};
+  for (final p in plan) {
+    if (p.channel == 'app_notices' || p.when.isBefore(from)) {
+      out.add(p);
+    } else {
+      (byDay[DateUtils.dateOnly(p.when)] ??= []).add(p);
+    }
+  }
+  if (!Entitlements.teasersOn) return out;
+  for (final day in (byDay.keys.toList()..sort()).take(60)) {
+    final list = byDay[day]!..sort((a, b) => a.when.compareTo(b.when));
+    final payments = list.every((p) => p.channel == 'recurring_due');
+    out.add(PlannedReminder(
+      id: NotificationService.teaserIdFor(day),
+      when: list.first.when,
+      title: payments ? loc('یادآوری پرداخت') : loc('یادآوری'),
+      body: teaserBody(list.length, payments: payments),
+      channel: 'reminder_summary',
+    ));
+  }
+  return out;
 }
 
 /// Identifies one item's return deadline (a changed deadline is a new one).
@@ -2870,6 +3015,8 @@ Map<String, double> spendingByTopCategoryThisMonth(List<Transaction> confirmed, 
 }
 
 Future<void> checkBudgetGoals() async {
+  // A feature of the full version (in the trial: its first 30 days).
+  if (!Entitlements.premium) return;
   final goals = await Store.loadBudgetGoals();
   if (goals.isEmpty) return;
   final accountList = await Store.loadAccounts();
@@ -2989,6 +3136,7 @@ Future<void> checkSpendingAnomalies({int lookbackMonths = 3}) async {
       (cat.id.hashCode & 0xffff) ^ 0x4000, // distinct id range from budget-goal notifications
       locf('هزینه‌ی «{0}» این ماه غیرعادی بالاست', [name]),
       locf('تا الان {0} خرج شده، حدود {1} بیشتر از میانگین {2} ماه قبل ({3}).', [(formatAmountInput(currentSpend)), (persianDigits('$pct%')), (persianDigits('$lookbackMonths')), (formatAmountInput(avg))]),
+      channel: 'spending_alerts',
     );
   }
   if (changed) await Store.saveAnomalyNotifyState(notifyState);
@@ -3024,6 +3172,7 @@ Future<void> checkReturnDeadlines() async {
             ? locf('{0} امروز آخرین مهلت مرجوعی است.', ['${item.name}${t.merchant.trim().isEmpty ? '' : ' (${t.merchant.trim()})'}'])
             : locf('{0} تا {1} امکان مرجوع کردن دارد.', ['${item.name}${t.merchant.trim().isEmpty ? '' : ' (${t.merchant.trim()})'}', formatDate(untilDay)]),
         payload: t.id,
+        channel: 'return_deadlines',
       );
     }
   }
@@ -3294,35 +3443,78 @@ class Store {
     await sp.remove(_pinSaltKey);
   }
 
-  /// Full-data backup as a JSON-encodable map (transactions, categories,
-  /// accounts). Deliberately excludes the Gemini key and lock PIN/hash -
-  /// those are per-device secrets, not app data.
+  /// Full-data backup as a JSON-encodable map: transactions, categories,
+  /// accounts, budget and savings goals, shopping lists and the exchange
+  /// rates (also what moves the trial version's data into the full one).
+  /// Deliberately excludes the AI keys and lock PIN/hash - those are
+  /// per-device secrets, not app data. (Older versions read the first three
+  /// and leave the rest.)
   static Future<Map<String, dynamic>> exportBackupData() async {
     final tx = await loadTransactions();
-    final categories = await loadCategories();
-    final accounts = await loadAccounts();
+    // As stored: shown names follow the language (see loadCategories).
+    final categories = await loadCategories(raw: true);
+    final accounts = await loadAccounts(raw: true);
+    final base = await loadBaseCurrency();
+    final rates = await loadExchangeRates();
     return {
       'backupVersion': 1,
       'exportedAt': DateTime.now().toIso8601String(),
       'transactions': tx.map((t) => t.toJson()).toList(),
       'categories': categories.map((c) => c.toJson()).toList(),
       'accounts': accounts.map((a) => a.toJson()).toList(),
+      'budgetGoals': (await loadBudgetGoals()).map((g) => g.toJson()).toList(),
+      'savingsGoals': (await loadSavingsGoals()).map((g) => g.toJson()).toList(),
+      'savingsContributions': (await loadSavingsContributions()).map((c) => c.toJson()).toList(),
+      'shoppingLists': (await loadShoppingLists()).map((l) => l.toJson()).toList(),
+      'firstPaymentOffRuleOk': (await loadOffRuleOk()).toList(),
+      if (base != null) 'baseCurrency': base,
+      if (rates.isNotEmpty) 'exchangeRates': rates,
+      ...Entitlements.backupFields(),
     };
   }
 
-  /// Replaces ALL current transactions/categories/accounts with the
-  /// contents of a previously exported backup map. Throws a descriptive
-  /// [FormatException] if the data doesn't look like a valid backup.
+  /// Replaces ALL current data with the contents of a previously exported
+  /// backup map (what an older backup doesn't have is left as it is).
+  /// Throws a descriptive [FormatException] if the data doesn't look like a
+  /// valid backup.
   static Future<void> restoreBackupData(Map<String, dynamic> data) async {
     if (data['transactions'] is! List || data['categories'] is! List || data['accounts'] is! List) {
       throw FormatException(loc('این فایل یک نسخه‌ی پشتیبان معتبر برنامه نیست.'));
     }
-    final tx = (data['transactions'] as List).map((j) => Transaction.fromJson(j)).toList();
-    final categories = (data['categories'] as List).map((j) => Category.fromJson(j)).toList();
-    final accounts = (data['accounts'] as List).map((j) => Account.fromJson(j)).toList();
+    List<T>? listOf<T>(String key, T Function(Map<String, dynamic>) fromJson) {
+      final v = data[key];
+      return v is List ? [for (final j in v) fromJson(Map<String, dynamic>.from(j as Map))] : null;
+    }
+
+    // Everything read first: a broken file changes nothing.
+    final tx = listOf('transactions', Transaction.fromJson)!;
+    final categories = listOf('categories', Category.fromJson)!;
+    final accounts = listOf('accounts', Account.fromJson)!;
+    final budgetGoals = listOf('budgetGoals', BudgetGoal.fromJson);
+    final savingsGoals = listOf('savingsGoals', SavingsGoal.fromJson);
+    final contributions = listOf('savingsContributions', SavingsContribution.fromJson);
+    final shoppingLists = listOf('shoppingLists', ShoppingList.fromJson);
+    final offRuleOk = data['firstPaymentOffRuleOk'];
+    final base = data['baseCurrency'];
+    final rates = data['exchangeRates'];
     await saveTransactions(tx);
     await saveCategories(categories);
     await saveAccounts(accounts);
+    if (budgetGoals != null) await saveBudgetGoals(budgetGoals);
+    if (savingsGoals != null) await saveSavingsGoals(savingsGoals);
+    if (contributions != null) await saveSavingsContributions(contributions);
+    if (shoppingLists != null) await saveShoppingLists(shoppingLists);
+    final sp = await SharedPreferences.getInstance();
+    if (offRuleOk is List) await sp.setStringList(_offRuleOkKey, [for (final k in offRuleOk) '$k']);
+    if (base is String) await saveBaseCurrency(base);
+    if (rates is Map) await saveExchangeRates({for (final e in rates.entries) '${e.key}': (e.value as num).toDouble()});
+    await Entitlements.noteRestored(data);
+  }
+
+  /// Whether anything was saved before (false on a new install).
+  static Future<bool> hasAnyData() async {
+    final sp = await SharedPreferences.getInstance();
+    return sp.containsKey(_langKey) || sp.containsKey(_txKey) || sp.containsKey(_accKey) || sp.containsKey(_catKey);
   }
 
   /// Whether a language was ever chosen (false on the very first start).
@@ -3503,8 +3695,9 @@ class Store {
     ];
     final sp = await SharedPreferences.getInstance();
     await sp.setStringList(_txKey, encoded);
-    // Return-deadline reminders follow every change of the saved items.
-    NotificationService.instance.scheduleReturnRemindersSoon();
+    // Reminders follow every change of the saved transactions (an edit, a
+    // sync from the other device, a restored backup).
+    NotificationService.instance.replanSoon();
     SyncService.instance.requestSync();
   }
 
@@ -3523,8 +3716,9 @@ class Store {
     ];
     final sp = await SharedPreferences.getInstance();
     await sp.setStringList(_txKey, encoded);
-    // Return-deadline reminders follow every change of the saved items.
-    NotificationService.instance.scheduleReturnRemindersSoon();
+    // Reminders follow every change of the saved transactions (an edit, a
+    // sync from the other device, a restored backup).
+    NotificationService.instance.replanSoon();
     SyncService.instance.requestSync();
   }
 
@@ -4486,12 +4680,24 @@ class _PinLockScreenState extends State<PinLockScreen> {
 }
 
 /// One entry of the app menu (the phone's slide-out menu and the
-/// permanent side menu on a computer).
-typedef AppMenuEntry = ({int index, IconData icon, String label, Widget Function() builder, String? section});
+/// permanent side menu on a computer). [premium]: in the trial version, one
+/// of the full version's (marked; once the trial is over it opens what the
+/// full version has instead).
+typedef AppMenuEntry = ({int index, IconData icon, String label, Widget Function() builder, String? section, bool premium});
 
 List<AppMenuEntry> appMenuEntries() {
-  AppMenuEntry e(int i, IconData icon, String label, Widget Function() b, [String? section]) =>
-      (index: i, icon: icon, label: label, builder: b, section: section);
+  AppMenuEntry e(int i, IconData icon, String label, Widget Function() b, [String? section]) {
+    final premium = Entitlements.isTrial && premiumMenuIndices.contains(i);
+    return (
+      index: i,
+      icon: icon,
+      label: label,
+      builder: premium && !Entitlements.premium ? () => PremiumScreen(feature: label) : b,
+      section: section,
+      premium: premium,
+    );
+  }
+
   return [
     e(0, Icons.home_outlined, tr('home'), () => const HomeScreen()),
     e(12, Icons.list_alt, tr('all_transactions'), () => const AllTransactionsScreen(), tr('section_transactions')),
@@ -4515,6 +4721,7 @@ List<AppMenuEntry> appMenuEntries() {
     e(5, Icons.rule_folder_outlined, tr('affected_by_category_delete'), () => const AffectedTransactionsScreen()),
     e(6, Icons.backup_outlined, tr('backup_restore_title'), () => const BackupRestoreScreen()),
     e(3, Icons.settings_outlined, tr('settings'), () => const SettingsScreen()),
+    if (Entitlements.isTrial) e(24, Icons.workspace_premium_outlined, loc('نسخه‌ی کامل'), () => const PremiumScreen()),
   ];
 }
 
@@ -4532,6 +4739,7 @@ List<Widget> _menuTiles(List<AppMenuEntry> entries, int selected, void Function(
     tiles.add(ListTile(
       leading: Icon(m.icon),
       title: Text(m.label),
+      trailing: m.premium ? const PremiumBadge() : null,
       selected: selected == m.index,
       dense: defaultTargetPlatform == TargetPlatform.windows,
       onTap: () => onTap(m),
@@ -4577,8 +4785,24 @@ class AppDrawer extends StatelessWidget {
           children: [
             DrawerHeader(
               child: Align(
-                alignment: Alignment.centerRight,
-                child: Text(loc('مدیریت مالی شخصی'), style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
+                alignment: AlignmentDirectional.centerStart,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(loc('مدیریت مالی شخصی'), style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
+                    // The trial version says so, with its days left.
+                    if (Entitlements.isTrial) ...[
+                      const SizedBox(height: 6),
+                      Text(
+                        Entitlements.premium
+                            ? '${loc('نسخه‌ی آزمایشی')} • ${locf('{0} روز مانده', [persianDigits('${Entitlements.daysLeft}')])}'
+                            : loc('نسخه‌ی آزمایشی'),
+                        style: TextStyle(fontSize: 13, color: ChartColors.of(context).warningText, fontWeight: FontWeight.w600),
+                      ),
+                    ],
+                  ],
+                ),
               ),
             ),
             ..._menuTiles(appMenuEntries(), currentIndex, (m) {
@@ -5017,6 +5241,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
             trailing: const Icon(Icons.chevron_left),
             onTap: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const AppLockSettingsScreen())),
           ),
+          // The trial version: the short reminders after six months.
+          if (Entitlements.isTrial) const TeaserSwitchTile(),
           if (WindowsUpdater.instance.supported) const WindowsUpdateTile(),
           ListTile(
             leading: const Icon(Icons.info_outline),
@@ -5280,7 +5506,7 @@ class AboutScreen extends StatelessWidget {
                   child: Image.asset('assets/icon/icon.png', width: 84, height: 84, errorBuilder: (_, __, ___) => const Icon(Icons.savings, size: 84)),
                 ),
                 const SizedBox(height: 12),
-                Text(loc('مدیریت مالی شخصی'), style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+                Text(appTitle, textAlign: TextAlign.center, style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
                 const SizedBox(height: 4),
                 Text(appVersionLabel(), style: TextStyle(color: Colors.grey.shade600, fontSize: 12)),
                 const SizedBox(height: 2),
@@ -7556,6 +7782,7 @@ class _HomeScreenState extends State<HomeScreen> with RouteAware, SingleTickerPr
   final Map<String, bool> _monthShowNotDue = {}; // "y-m" -> true shows the not-yet-due list instead of the due one
   int shoppingPending = 0; // items not yet ticked off across all shopping lists
   int confirmedDuplicates = 0; // likely double-entered confirmed transactions
+  int? _backupOverdue; // the trial version, once it's over: days since the last backup
   bool _startupChecksDone = false;
   // The goals the dashboard sums up (they cover every account).
   List<BudgetGoal> _budgetGoals = [];
@@ -7693,6 +7920,7 @@ class _HomeScreenState extends State<HomeScreen> with RouteAware, SingleTickerPr
       _memo.clear();
       shoppingPending = await _loadShoppingPending();
       await _loadGoals();
+      _backupOverdue = await backupOverdueDays();
       if (mounted) setState(() {});
       if (_startupChecksDone && !appLocked.value) unawaited(_countConfirmedDuplicates());
       // Something may have been changed on the screen just closed.
@@ -7720,6 +7948,7 @@ class _HomeScreenState extends State<HomeScreen> with RouteAware, SingleTickerPr
       _loadStep = loc('خواندن لیست‌های خرید');
       shoppingPending = await _loadShoppingPending();
       await _loadGoals();
+      _backupOverdue = await backupOverdueDays();
     } catch (e, st) {
       if (mounted) setState(() => _loadError = '$_loadStep:\n$e\n\n$st');
       return;
@@ -7750,6 +7979,10 @@ class _HomeScreenState extends State<HomeScreen> with RouteAware, SingleTickerPr
         for (final step in <Future<void> Function()>[
           loadPairVerdicts,
           _countConfirmedDuplicates,
+          _startupMessages,
+          // A backup handed over from another app (e.g. the trial version's
+          // data) that opened this one.
+          checkIncomingBackup,
           NotificationService.instance.askPermissionOnce,
           NotificationService.instance.rescheduleAll,
           SyncService.instance.start,
@@ -7771,6 +8004,14 @@ class _HomeScreenState extends State<HomeScreen> with RouteAware, SingleTickerPr
         }
       }));
     }
+  }
+
+  /// What's new after a Bazaar version was updated, and the trial version's
+  /// messages (each once).
+  Future<void> _startupMessages() async {
+    await maybeShowReleaseNotes(context);
+    if (mounted) await showTrialNotices(context);
+    if (mounted) setState(() {}); // the trial's line may have changed
   }
 
   String categoryName(String id) {
@@ -8039,6 +8280,17 @@ class _HomeScreenState extends State<HomeScreen> with RouteAware, SingleTickerPr
   /// return periods running out.
   List<Widget> _attentionRows(ChartColors colors) {
     final rows = <Widget>[
+      // The trial version's days left (or that it's over).
+      if (Entitlements.isTrial) const TrialBanner(),
+      if (_backupOverdue != null)
+        AttentionRow(
+          icon: Icons.backup_outlined,
+          color: colors.warning,
+          iconColor: colors.warningText,
+          text: locf('{0} روز از آخرین پشتیبان گذشته', [persianDigits('$_backupOverdue')]),
+          detail: loc('پشتیبان خودکار در نسخه‌ی کامل است؛ یک پشتیبان دستی بگیرید.'),
+          onTap: () => _openMenuPage(6),
+        ),
       if (draftCount > 0)
         AttentionRow(
           icon: Icons.edit_note_outlined,
@@ -8047,7 +8299,8 @@ class _HomeScreenState extends State<HomeScreen> with RouteAware, SingleTickerPr
           text: locf('{0} پیش‌نویس منتظر بررسی و ثبت نهایی', [persianDigits('$draftCount')]),
           onTap: _openDrafts,
         ),
-      if (confirmedDuplicates > 0)
+      // (Finding duplicates is in the full version.)
+      if (confirmedDuplicates > 0 && Entitlements.premium)
         AttentionRow(
           icon: Icons.content_copy_outlined,
           color: colors.warning,
@@ -8199,7 +8452,25 @@ class _HomeScreenState extends State<HomeScreen> with RouteAware, SingleTickerPr
       );
     }
 
-    return DashGrid(tiles: [weekTile, budgetTile, savingsTile, trendTile]);
+    // In the trial version, once it's over: what the full version adds
+    // there instead.
+    Widget locked(IconData icon, String title, String detail, int page) => DashTile(
+          icon: icon,
+          color: colors.warningText,
+          title: title,
+          value: loc('نسخه‌ی کامل'),
+          valueIcon: Icons.lock_outline,
+          valueColor: colors.warningText,
+          detail: detail,
+          onTap: () => _openMenuPage(page),
+        );
+    final open = Entitlements.premium;
+    return DashGrid(tiles: [
+      weekTile,
+      open ? budgetTile : locked(Icons.flag_outlined, loc('بودجه‌ی این ماه'), loc('سقف هزینه برای هر دسته و هشدار نزدیک شدن به آن'), 14),
+      open ? savingsTile : locked(Icons.savings_outlined, loc('اهداف پس‌انداز'), loc('پیگیری پس‌انداز برای خریدهای بزرگ'), 15),
+      trendTile,
+    ]);
   }
 
   /// What the "safe to spend" figure subtracts, so a surprising number can
@@ -9970,7 +10241,28 @@ class _DraftsScreenState extends State<DraftsScreen> {
                       ...bankWithDup.map((e) => _tile(e.t, duplicates: e.dups, bank: true)),
                     ],
                   ),
-            confirmedPairs.isEmpty
+            // Finding duplicates is in the full version (the trial version:
+            // its first 30 days).
+            !Entitlements.premium
+                ? Center(
+                    child: Padding(
+                      padding: const EdgeInsets.all(24),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const PremiumBadge(),
+                          const SizedBox(height: 12),
+                          Text(loc('پیدا کردن تراکنش‌های تکراری در نسخه‌ی کامل است.'), textAlign: TextAlign.center),
+                          const SizedBox(height: 12),
+                          FilledButton.tonal(
+                            onPressed: () => Navigator.push(context, MaterialPageRoute(builder: (_) => PremiumScreen(feature: loc('تراکنش‌های تکراری')))),
+                            child: Text(loc('درباره‌ی نسخه‌ی کامل')),
+                          ),
+                        ],
+                      ),
+                    ),
+                  )
+                : confirmedPairs.isEmpty
                 ? Center(
                     child: Padding(
                       padding: const EdgeInsets.all(24),
@@ -11623,6 +11915,9 @@ DateTime? autoBackupTime(File f) {
 Future<bool> maybeRunAutoBackup({bool force = false}) async {
   final freq = await Store.loadAutoBackupFrequency();
   if (freq == AutoBackupFrequency.off && !force) return false;
+  // Automatic backups are in the full version (the trial version: its
+  // first 30 days); one made by hand always works.
+  if (!force && !Entitlements.premium) return false;
   final last = await Store.loadLastAutoBackupAt();
   final now = DateTime.now();
   if (!force && last != null) {
@@ -18775,6 +19070,7 @@ class _BackupRestoreScreenState extends State<BackupRestoreScreen> {
     setState(() => busy = true);
     try {
       final path = await _buildBackupFile();
+      await noteBackupMade();
       await Share.shareXFiles([XFile(path)], text: loc('نسخه‌ی پشتیبان مدیریت مالی شخصی'));
     } catch (e) {
       if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(locf('خطا: {0}', [e]))));
@@ -18784,6 +19080,8 @@ class _BackupRestoreScreenState extends State<BackupRestoreScreen> {
   }
 
   Future<void> _exportExcel() async {
+    if (!await requirePremium(context, loc('خروجی اکسل'))) return;
+    if (!mounted) return;
     setState(() => busy = true);
     try {
       final path = await _buildExcelFile();
@@ -18808,7 +19106,7 @@ class _BackupRestoreScreenState extends State<BackupRestoreScreen> {
       builder: (ctx) => AlertDialog(
         title: Text(loc('بازیابی نسخه‌ی پشتیبان')),
         content: Text(
-          loc('همه‌ی اطلاعات فعلی برنامه (تراکنش‌ها، دسته‌بندی‌ها، حساب‌ها) با محتوای این فایل جایگزین می‌شود. این کار قابل بازگشت نیست. ادامه می‌دهید؟'),
+          loc('همه‌ی اطلاعات فعلی برنامه (تراکنش‌ها، دسته‌بندی‌ها، حساب‌ها، اهداف و لیست‌های خرید) با محتوای این فایل جایگزین می‌شود. این کار قابل بازگشت نیست. ادامه می‌دهید؟'),
         ),
         actions: [
           TextButton(onPressed: () => Navigator.pop(ctx, false), child: Text(tr('cancel'))),
@@ -18843,7 +19141,7 @@ class _BackupRestoreScreenState extends State<BackupRestoreScreen> {
             child: ListTile(
               leading: const Icon(Icons.cloud_upload_outlined),
               title: Text(loc('تهیه‌ی نسخه‌ی پشتیبان')),
-              subtitle: Text(loc('خروجی کامل تراکنش‌ها، دسته‌بندی‌ها و حساب‌ها')),
+              subtitle: Text(loc('خروجی کامل تراکنش‌ها، دسته‌بندی‌ها، حساب‌ها، اهداف و لیست‌های خرید')),
               trailing: busy
                   ? const SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2))
                   : const Icon(Icons.chevron_left),
@@ -18864,10 +19162,21 @@ class _BackupRestoreScreenState extends State<BackupRestoreScreen> {
               leading: const Icon(Icons.table_chart_outlined),
               title: Text(loc('خروجی اکسل')),
               subtitle: Text(loc('خروجی تراکنش‌ها به فایل اکسل')),
-              trailing: busy ? null : const Icon(Icons.chevron_left),
+              trailing: busy ? null : (Entitlements.isTrial ? const PremiumBadge() : const Icon(Icons.chevron_left)),
               onTap: busy ? null : _exportExcel,
             ),
           ),
+          // The trial version: all of its data into the full version.
+          if (Entitlements.isTrial)
+            Card(
+              child: ListTile(
+                leading: const Icon(Icons.move_up_outlined),
+                title: Text(loc('انتقال اطلاعات به نسخه‌ی کامل')),
+                subtitle: Text(loc('همه‌ی اطلاعات این برنامه به نسخه‌ی کامل منتقل می‌شود')),
+                trailing: busy ? null : const Icon(Icons.chevron_left),
+                onTap: busy ? null : () => transferToFullVersion(context),
+              ),
+            ),
           const SizedBox(height: 8),
           Card(
             child: Padding(
@@ -18880,8 +19189,17 @@ class _BackupRestoreScreenState extends State<BackupRestoreScreen> {
                       const Icon(Icons.schedule_outlined, size: 20),
                       const SizedBox(width: 10),
                       Expanded(child: Text(loc('پشتیبان‌گیری خودکار'), style: const TextStyle(fontWeight: FontWeight.w600))),
+                      if (Entitlements.isTrial) const PremiumBadge(),
                     ],
                   ),
+                  // The trial version, once it's over: by hand only.
+                  if (!Entitlements.premium) ...[
+                    const SizedBox(height: 6),
+                    Text(
+                      loc('پشتیبان‌گیری خودکار در نسخه‌ی کامل است؛ «همین الان» و پشتیبان دستی رایگان است و نسخه‌های قبلی را همچنان می‌توانید بازیابی کنید.'),
+                      style: TextStyle(fontSize: 12, color: ChartColors.of(context).warningText),
+                    ),
+                  ],
                   const SizedBox(height: 6),
                   Text(
                     locf('در بازه‌ی انتخابی، یک نسخه‌ی پشتیبان خودکار روی همین دستگاه ذخیره می‌شود (بدون نیاز به کار دستی). {0} نسخه‌ی آخر نگه داشته می‌شود و از فهرست زیر می‌توانید هر کدام را بازیابی یا ارسال کنید.', [persianDigits('$kAutoBackupsKept')]),
@@ -18900,12 +19218,14 @@ class _BackupRestoreScreenState extends State<BackupRestoreScreen> {
                           items: AutoBackupFrequency.values
                               .map((f) => DropdownMenuItem(value: f, child: Text(f.label, maxLines: 1, overflow: TextOverflow.ellipsis)))
                               .toList(),
-                          onChanged: (v) async {
-                            if (v == null) return;
-                            setState(() => autoFreq = v);
-                            await Store.saveAutoBackupFrequency(v);
-                            if (v != AutoBackupFrequency.off && await maybeRunAutoBackup()) await _loadAutoBackups();
-                          },
+                          onChanged: !Entitlements.premium
+                              ? null
+                              : (v) async {
+                                  if (v == null) return;
+                                  setState(() => autoFreq = v);
+                                  await Store.saveAutoBackupFrequency(v);
+                                  if (v != AutoBackupFrequency.off && await maybeRunAutoBackup()) await _loadAutoBackups();
+                                },
                         ),
                       ),
                       const SizedBox(width: 8),
@@ -18983,7 +19303,30 @@ class ScanEntryScreen extends StatefulWidget {
 class _ScanEntryScreenState extends State<ScanEntryScreen> {
   bool busy = false;
 
+  /// Reads left this month (the trial version once it's over; null: no
+  /// limit).
+  int? _scansLeft;
+
+  @override
+  void initState() {
+    super.initState();
+    Entitlements.scansLeft().then((v) {
+      if (mounted) setState(() => _scansLeft = v);
+    });
+  }
+
   Future<void> _process(bool isPayslip, ScanSource source) async {
+    final left = await Entitlements.scansLeft();
+    if (left != null && left <= 0) {
+      if (mounted) {
+        await showPremiumSheet(
+          context,
+          loc('خواندن رسید بدون محدودیت'),
+          message: locf('{0} خواندن رسید و فیش حقوقی این ماه استفاده شده است. ماه بعد دوباره {0} بار دارید؛ در نسخه‌ی کامل محدودیتی نیست. تراکنش را می‌توانید دستی ثبت کنید.', [persianDigits('${Entitlements.scanQuota}')]),
+        );
+      }
+      return;
+    }
     String imagePath;
     try {
       if (source == ScanSource.pdf) {
@@ -19041,6 +19384,9 @@ class _ScanEntryScreenState extends State<ScanEntryScreen> {
         throw Exception(loc('فایل تصویر خوانده نشد. لطفاً دوباره امتحان کنید.'));
       }
       final text = await extractTextFromImage(imagePath);
+      // One of the month's reads (the trial version once it's over).
+      await Entitlements.noteScan();
+      _scansLeft = await Entitlements.scansLeft();
       if (!context.mounted) return;
       Transaction? result;
       if (isPayslip) {
@@ -19164,6 +19510,21 @@ class _ScanEntryScreenState extends State<ScanEntryScreen> {
                   ),
                 ],
               ),
+              if (_scansLeft != null) ...[
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    Icon(Icons.info_outline, size: 16, color: ChartColors.of(context).warningText),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        locf('این ماه {0} از {1} خواندن مانده (در نسخه‌ی کامل بدون محدودیت).', [persianDigits('$_scansLeft'), persianDigits('${Entitlements.scanQuota}')]),
+                        style: TextStyle(fontSize: 12.5, color: ChartColors.of(context).warningText),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
             ],
           ),
           if (busy)
@@ -19593,19 +19954,23 @@ class _ReceiptReviewScreenState extends State<ReceiptReviewScreen> {
           return pinnedBottomButtons(context, [
             // For an already saved transaction this keeps it as it was (draft
             // or final) and just saves the edits - enabled once changed.
-            if (widget.existing == null)
-              OutlinedButton(
-                onPressed: () => _save(draft: true),
-                style: OutlinedButton.styleFrom(minimumSize: const Size.fromHeight(48)),
-                child: Text(loc('ذخیره پیش‌نویس')),
-              )
-            else if (widget.existing!.draft)
-              OutlinedButton(
-                onPressed: changed ? () => _save(draft: true) : null,
-                style: OutlinedButton.styleFrom(minimumSize: const Size.fromHeight(48)),
-                child: Text(loc('ذخیره تغییرات')),
-              )
-            else
+            // (Drafts are in the full version: in the trial version, once
+            // it's over, a draft can only be saved for good.)
+            if (widget.existing == null) ...[
+              if (Entitlements.premium)
+                OutlinedButton(
+                  onPressed: () => _save(draft: true),
+                  style: OutlinedButton.styleFrom(minimumSize: const Size.fromHeight(48)),
+                  child: Text(loc('ذخیره پیش‌نویس')),
+                ),
+            ] else if (widget.existing!.draft) ...[
+              if (Entitlements.premium)
+                OutlinedButton(
+                  onPressed: changed ? () => _save(draft: true) : null,
+                  style: OutlinedButton.styleFrom(minimumSize: const Size.fromHeight(48)),
+                  child: Text(loc('ذخیره تغییرات')),
+                ),
+            ] else
               FilledButton(
                 onPressed: changed ? () => _save(draft: false) : null,
                 style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(48)),
@@ -20189,19 +20554,23 @@ class _PayslipReviewScreenState extends State<PayslipReviewScreen> {
           return pinnedBottomButtons(context, [
             // For an already saved transaction this keeps it as it was (draft
             // or final) and just saves the edits - enabled once changed.
-            if (widget.existing == null)
-              OutlinedButton(
-                onPressed: () => _save(draft: true),
-                style: OutlinedButton.styleFrom(minimumSize: const Size.fromHeight(48)),
-                child: Text(loc('ذخیره پیش‌نویس')),
-              )
-            else if (widget.existing!.draft)
-              OutlinedButton(
-                onPressed: changed ? () => _save(draft: true) : null,
-                style: OutlinedButton.styleFrom(minimumSize: const Size.fromHeight(48)),
-                child: Text(loc('ذخیره تغییرات')),
-              )
-            else
+            // (Drafts are in the full version: in the trial version, once
+            // it's over, a draft can only be saved for good.)
+            if (widget.existing == null) ...[
+              if (Entitlements.premium)
+                OutlinedButton(
+                  onPressed: () => _save(draft: true),
+                  style: OutlinedButton.styleFrom(minimumSize: const Size.fromHeight(48)),
+                  child: Text(loc('ذخیره پیش‌نویس')),
+                ),
+            ] else if (widget.existing!.draft) ...[
+              if (Entitlements.premium)
+                OutlinedButton(
+                  onPressed: changed ? () => _save(draft: true) : null,
+                  style: OutlinedButton.styleFrom(minimumSize: const Size.fromHeight(48)),
+                  child: Text(loc('ذخیره تغییرات')),
+                ),
+            ] else
               FilledButton(
                 onPressed: changed ? () => _save(draft: false) : null,
                 style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(48)),
@@ -21284,7 +21653,8 @@ class _TransactionEditorState extends State<TransactionEditor> {
       notifyEnabled: notifyEnabled,
       notifyLastTwoEnabled: notifyEnabled && notifyLastTwoEnabled,
       notifyMessage: notifyMessageCtrl.text.trim(),
-      notifyDaysBeforeEach: notifyEnabled && notifyEachEnabled ? parseInt(notifyDaysCtrl.text) : null,
+      // (An empty or zero day count: a day before.)
+      notifyDaysBeforeEach: notifyEnabled && notifyEachEnabled ? max(1, parseInt(notifyDaysCtrl.text) ?? 1) : null,
       payslipDetails: payslipDetails,
     );
     // Scheduling/cancelling reminders doesn't need to block the save flow -
@@ -21582,6 +21952,13 @@ class _TransactionEditorState extends State<TransactionEditor> {
               if (v) await NotificationService.instance.requestPermission();
               setState(() {
                 notifyEnabled = v;
+                // Turned on with nothing to be reminded of (which used to
+                // schedule no reminder at all): a day before each payment,
+                // to change below.
+                if (v && !notifyEachEnabled && !(notifyLastTwoEnabled && endMode != 'unlimited')) {
+                  notifyEachEnabled = true;
+                  if ((parseInt(notifyDaysCtrl.text) ?? 0) <= 0) notifyDaysCtrl.text = persianDigits('1');
+                }
                 _dirty = true;
               });
             },
@@ -21621,6 +21998,7 @@ class _TransactionEditorState extends State<TransactionEditor> {
               value: notifyEachEnabled,
               onChanged: (v) => setState(() {
                 notifyEachEnabled = v ?? false;
+                if (notifyEachEnabled && (parseInt(notifyDaysCtrl.text) ?? 0) <= 0) notifyDaysCtrl.text = persianDigits('1');
                 _dirty = true;
               }),
             ),
@@ -21669,14 +22047,16 @@ class _TransactionEditorState extends State<TransactionEditor> {
         // A confirmed transaction only needs "save changes", enabled once
         // something was changed. A draft keeps "save changes" (into the same
         // draft, also enabled once changed) next to "final save"; a new
-        // transaction gets "save as draft" and "final save".
-        if (widget.existing == null)
+        // transaction gets "save as draft" and "final save". (Drafts are in
+        // the full version: in the trial version, once it's over, only the
+        // final save.)
+        if (widget.existing == null && Entitlements.premium)
           OutlinedButton(
             onPressed: () => _save(asDraft: true),
             style: OutlinedButton.styleFrom(minimumSize: const Size.fromHeight(48)),
             child: Text(tr('save_as_draft'), textAlign: TextAlign.center),
           )
-        else if (widget.existing!.draft)
+        else if (widget.existing != null && widget.existing!.draft && Entitlements.premium)
           OutlinedButton(
             onPressed: _dirty ? () => _save(asDraft: true) : null,
             style: OutlinedButton.styleFrom(minimumSize: const Size.fromHeight(48)),
@@ -22363,6 +22743,15 @@ class _AccountManagementScreenState extends State<AccountManagementScreen> {
   }
 
   Future<void> _editAccount({Account? existing}) async {
+    // The trial version, once it's over: two accounts, in the main currency.
+    if (existing == null && !Entitlements.premium && accounts.length >= Entitlements.freeAccounts) {
+      await showPremiumSheet(
+        context,
+        loc('حساب‌های بیشتر'),
+        message: locf('در نسخه‌ی رایگان {0} حساب به ارز اصلی دارید (با انتقال بین آن‌ها). حساب‌های بیشتر و ارزهای دیگر در نسخه‌ی کامل است.', [persianDigits('${Entitlements.freeAccounts}')]),
+      );
+      return;
+    }
     final nameCtrl = TextEditingController(text: existing?.name ?? '');
     final balanceCtrl = TextEditingController(text: existing?.initialBalance != null && existing!.initialBalance != 0
         ? formatAmountInput(existing.initialBalance)
@@ -22406,8 +22795,16 @@ class _AccountManagementScreenState extends State<AccountManagementScreen> {
                 else
                   DropdownButtonFormField<String>(
                     initialValue: currency,
-                    decoration: InputDecoration(labelText: loc('واحد پول')),
-                    items: (existing == null ? kCurrencies : const ['IRR', 'IRT'])
+                    decoration: InputDecoration(
+                      labelText: loc('واحد پول'),
+                      // The trial version, once it's over: the main currency only.
+                      helperText: existing == null && !Entitlements.premium && accounts.isNotEmpty ? loc('ارزهای دیگر در نسخه‌ی کامل است.') : null,
+                    ),
+                    items: (existing != null
+                            ? const ['IRR', 'IRT']
+                            : !Entitlements.premium && accounts.isNotEmpty
+                                ? [mainCur]
+                                : kCurrencies)
                         .map((c) => DropdownMenuItem(value: c, child: Text(currencyLabel(c))))
                         .toList(),
                     onChanged: (v) => setLocal(() => currency = v ?? currency),

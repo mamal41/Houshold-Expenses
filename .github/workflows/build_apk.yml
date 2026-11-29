@@ -10,7 +10,8 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # Three APKs: GitHub, Cafe Bazaar, Cafe Bazaar trial.
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v5
@@ -91,6 +92,25 @@ jobs:
           echo "--- AndroidManifest.xml ---"; cat "$MANIFEST"
           grep -q ScheduledNotificationReceiver "$MANIFEST"
           grep -q ScheduledNotificationBootReceiver "$MANIFEST"
+      - name: Add the app's own Android code (store page, backups handed over from other apps)
+        run: |
+          # MainActivity (still a FlutterFragmentActivity for local_auth) with
+          # the app's channel, and ReceiveActivity, which takes a backup
+          # shared or opened from another app - the trial version's data,
+          # or a backup file from a messenger or a file manager.
+          DIR=$(dirname "$(find android/app/src/main -name MainActivity.kt)")
+          cp android_code/MainActivity.kt android_code/ReceiveActivity.kt "$DIR/"
+          python3 - <<'PY'
+          import pathlib
+          manifest = pathlib.Path('android/app/src/main/AndroidManifest.xml')
+          fragment = pathlib.Path('android_code/ReceiveActivity.xml').read_text(encoding='utf-8')
+          text = manifest.read_text(encoding='utf-8')
+          assert text.count('</application>') == 1
+          manifest.write_text(text.replace('</application>', fragment + '    </application>'), encoding='utf-8')
+          PY
+          echo "--- AndroidManifest.xml ---"; cat android/app/src/main/AndroidManifest.xml
+          grep -q 'android:name=".ReceiveActivity"' android/app/src/main/AndroidManifest.xml
+          grep -q 'class MainActivity : FlutterFragmentActivity' "$DIR/MainActivity.kt"
       - name: Configure stable release signing
         env:
           KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
@@ -330,16 +350,22 @@ jobs:
       - name: Check the permissions of both APKs
         run: |
           AAPT=$(ls -d $ANDROID_HOME/build-tools/*/aapt2 | sort -V | tail -1)
+          fail() { echo "::error::$1"; exit 1; }
           for APK in ModiriatMali.apk ModiriatMali-Bazaar.apk; do
             [ -f "$APK" ] || continue
             echo "### $APK" | tee -a "$GITHUB_STEP_SUMMARY"
             "$AAPT" dump permissions "$APK" | tee -a "$GITHUB_STEP_SUMMARY"
           done
-          ! "$AAPT" dump permissions ModiriatMali-Bazaar.apk | grep -q REQUEST_INSTALL_PACKAGES
-          ! "$AAPT" dump permissions ModiriatMali-Bazaar.apk | grep -q READ_MEDIA_VIDEO
-          "$AAPT" dump badging ModiriatMali.apk | grep -q "package: name='com.personalfinance.personal_finance'"
-          "$AAPT" dump badging ModiriatMali-Bazaar.apk | grep "package: name=" | tee -a "$GITHUB_STEP_SUMMARY"
-          "$AAPT" dump badging ModiriatMali-Bazaar.apk | grep -q "package: name='com.personalfinance.personal_finance.bazaar'"
+          # (Into files first: a "! ... | grep" check never fails a step.)
+          "$AAPT" dump permissions ModiriatMali-Bazaar.apk > bazaar-permissions.txt
+          if grep -q -e REQUEST_INSTALL_PACKAGES -e READ_MEDIA_VIDEO bazaar-permissions.txt; then fail "Bazaar APK: a permission it must not have"; fi
+          if [ -f ModiriatMali.apk ]; then
+            "$AAPT" dump badging ModiriatMali.apk > github-badging.txt
+            grep -q "package: name='com.personalfinance.personal_finance'" github-badging.txt || fail "GitHub APK: wrong package"
+          fi
+          "$AAPT" dump badging ModiriatMali-Bazaar.apk > bazaar-badging.txt
+          grep "package: name=" bazaar-badging.txt | tee -a "$GITHUB_STEP_SUMMARY"
+          grep -q "package: name='com.personalfinance.personal_finance.bazaar'" bazaar-badging.txt || fail "Bazaar APK: wrong package"
       - uses: actions/upload-artifact@v4
         with:
           name: Modiriat-Mali-Bazaar-APK
@@ -360,3 +386,62 @@ jobs:
             sleep $((attempt * 15))
           done
           gh release view "$tag" --repo "${{ github.repository }}" --json assets --jq '.assets[].name' | grep -qx ModiriatMali-Bazaar.apk
+      - name: Build the Cafe Bazaar trial APK
+        # A third app, next to the full Bazaar version: the free trial
+        # (everything open for 30 days, then the basics; its data moves to
+        # the full version with one button). Like the Bazaar build: no sync
+        # and no self-update. It doesn't take backups from other apps (it
+        # hands its data over), and its name and icon say "trial".
+        run: |
+          MANIFEST="android/app/src/main/AndroidManifest.xml"
+          sed -i '/<!-- receive-backup:start/,/<!-- receive-backup:end -->/d' "$MANIFEST"
+          if grep -q ReceiveActivity "$MANIFEST"; then echo "::error::ReceiveActivity still in the trial's manifest"; exit 1; fi
+          sed -i 's/android:label="مدیریت مالی شخصی"/android:label="مدیریت مالی (آزمایشی)"/' "$MANIFEST"
+          grep -q 'android:label="مدیریت مالی (آزمایشی)"' "$MANIFEST"
+          sed -i 's/"com\.personalfinance\.personal_finance\.bazaar"/"com.personalfinance.personal_finance.bazaar.trial"/' android/app/build.gradle*
+          grep -n 'applicationId' android/app/build.gradle*
+          grep -q 'personal_finance.bazaar.trial' android/app/build.gradle*
+          dart run flutter_launcher_icons -f flutter_launcher_icons-trial.yaml
+          flutter build apk --release --no-tree-shake-icons \
+            --build-name=1.0.${{ github.run_number }} --build-number=${{ github.run_number }} \
+            --dart-define=BAZAAR=true --dart-define=BAZAAR_TRIAL=true --dart-define=BAZAAR_BUILD=${{ github.run_number }}
+          cp build/app/outputs/flutter-apk/app-release.apk ModiriatMali-Bazaar-Trial.apk
+      - name: Check the trial APK
+        run: |
+          AAPT=$(ls -d $ANDROID_HOME/build-tools/*/aapt2 | sort -V | tail -1)
+          fail() { echo "::error::$1"; exit 1; }
+          echo "### ModiriatMali-Bazaar-Trial.apk" | tee -a "$GITHUB_STEP_SUMMARY"
+          "$AAPT" dump permissions ModiriatMali-Bazaar-Trial.apk > trial-permissions.txt
+          tee -a "$GITHUB_STEP_SUMMARY" < trial-permissions.txt
+          if grep -q -e REQUEST_INSTALL_PACKAGES -e READ_MEDIA_VIDEO trial-permissions.txt; then fail "trial APK: a permission it must not have"; fi
+          "$AAPT" dump badging ModiriatMali-Bazaar-Trial.apk > trial-badging.txt
+          grep -E "package: name=|application-label:" trial-badging.txt | tee -a "$GITHUB_STEP_SUMMARY"
+          grep -q "package: name='com.personalfinance.personal_finance.bazaar.trial'" trial-badging.txt || fail "trial APK: wrong package"
+          # The full versions take backups from other apps, the trial doesn't.
+          for APK in ModiriatMali.apk ModiriatMali-Bazaar.apk; do
+            [ -f "$APK" ] || continue
+            "$AAPT" dump xmltree --file AndroidManifest.xml "$APK" > manifest.txt
+            grep -q ReceiveActivity manifest.txt || fail "$APK: no ReceiveActivity"
+          done
+          "$AAPT" dump xmltree --file AndroidManifest.xml ModiriatMali-Bazaar-Trial.apk > trial-manifest.txt
+          if grep -q ReceiveActivity trial-manifest.txt; then fail "trial APK: has ReceiveActivity"; fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Modiriat-Mali-Bazaar-Trial-APK
+          path: ModiriatMali-Bazaar-Trial.apk
+          if-no-files-found: error
+          retention-days: 30
+      - name: Publish the Bazaar trial APK (for uploading to Cafe Bazaar)
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="bazaar-trial-v${{ github.run_number }}"
+          for attempt in 1 2 3 4 5; do
+            gh release view "$tag" --repo "${{ github.repository }}" >/dev/null 2>&1 ||
+              gh release create "$tag" --repo "${{ github.repository }}" --target "${{ github.sha }}" \
+                --title "نسخه آزمایشی اندروید (کافه بازار) ${{ github.run_number }}" --notes "نسخه آزمایشی اندروید برای کافه بازار: برنامه‌ای جدا (package com.personalfinance.personal_finance.bazaar.trial). ۳۰ روز همه‌ی امکانات، بعد از آن امکانات پایه رایگان؛ انتقال اطلاعات به نسخه‌ی کامل. APK of the Android trial version for Cafe Bazaar." --latest=false || true
+            gh release upload "$tag" ModiriatMali-Bazaar-Trial.apk --repo "${{ github.repository }}" --clobber && break
+            sleep $((attempt * 15))
+          done
+          gh release view "$tag" --repo "${{ github.repository }}" --json assets --jq '.assets[].name' | grep -qx ModiriatMali-Bazaar-Trial.apk
