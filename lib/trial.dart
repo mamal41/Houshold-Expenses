@@ -486,7 +486,8 @@ Future<void> openFullVersionPage(BuildContext context) async {
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(loc('در برنامه‌ی بازار، «مدیریت مالی شخصی» را جستجو کنید؛ یا این نشانی را در مرورگر باز کنید:')),
+          // (The full version's name on Bazaar.)
+          Text(loc('در برنامه‌ی بازار، «مدیریت مالی خانواده» را جستجو کنید؛ یا این نشانی را در مرورگر باز کنید:')),
           const SizedBox(height: 8),
           const SelectableText('https://cafebazaar.ir/app/$kFullVersionPackage', textDirection: TextDirection.ltr),
         ],
