@@ -152,6 +152,89 @@ void main() {
     expect(find.text(monthLabel(-3)), findsOneWidget);
   });
 
+  testWidgets('a category picked in the filter: the list folds, the breakdown shows its subcategories', (tester) async {
+    final now = DateUtils.dateOnly(DateTime.now());
+    await Store.saveTransactions([
+      ...await Store.loadTransactions(),
+      Transaction(id: 'm1', type: TxType.expense, amount: 300, categoryId: 'e_food_market', accountId: 'default', date: now),
+      Transaction(id: 'r1', type: TxType.expense, amount: 200, categoryId: 'e_food_restaurant', accountId: 'default', date: now),
+    ]);
+    await open(tester, const ReportsScreen(), width: 800);
+    Finder inList(Finder f) => find.descendant(of: find.byKey(CategoryFilterField.listKey), matching: f);
+    Finder rowOf(String name) => find.ancestor(of: inList(find.text(name)), matching: find.byType(InkWell)).first;
+    Future<void> openList() async {
+      await tester.tap(find.byType(CategoryFilterField));
+      await pumpFor(tester);
+    }
+
+    // (The list scrolls: what is tapped is brought into view first.)
+    Future<void> tapInList(Finder f) async {
+      await tester.ensureVisible(f);
+      await pumpFor(tester, 2);
+      await tester.tap(f);
+      await pumpFor(tester);
+    }
+
+    // The list opens with the main categories only.
+    await openList();
+    expect(inList(find.text('خوراک و خواربار')), findsOneWidget);
+    expect(inList(find.text('رستوران')), findsNothing);
+    // Their arrow shows their subcategories.
+    await tapInList(find.descendant(of: rowOf('خوراک و خواربار'), matching: find.byTooltip(loc('نمایش زیردسته‌ها'))));
+    expect(inList(find.text('رستوران')), findsOneWidget);
+    await tapInList(inList(find.text('رستوران')));
+    // A subcategory: the breakdown is that subcategory.
+    expect(inList(find.text('سوپرمارکت')), findsNothing); // (closed)
+    expect(find.text('رستوران'), findsNWidgets(2)); // the field and the breakdown
+    expect(find.text(formatMoney(200, 'IRT')), findsWidgets);
+
+    // Opened again, the choice shows; the main category itself is picked
+    // with a tap on its name.
+    await openList();
+    expect(inList(find.text('رستوران')), findsOneWidget);
+    await tapInList(inList(find.text('خوراک و خواربار')));
+    // Its subcategories in the breakdown, and what is filed on it directly.
+    expect(find.text('سوپرمارکت'), findsOneWidget);
+    expect(find.text('رستوران'), findsOneWidget);
+    expect(find.text(locf('{0} (بدون زیردسته)', ['خوراک و خواربار'])), findsOneWidget);
+    expect(find.text(formatMoney(300, 'IRT')), findsWidgets);
+
+    // Back to all: the main categories again.
+    await openList();
+    await tapInList(inList(find.text(loc('همه‌ی دسته‌بندی‌ها'))));
+    expect(find.text('سوپرمارکت'), findsNothing);
+    expect(find.text('خوراک و خواربار'), findsOneWidget);
+  });
+
+  testWidgets('the same folding list in the filter of All transactions', (tester) async {
+    final now = DateUtils.dateOnly(DateTime.now());
+    await Store.saveTransactions([
+      ...await Store.loadTransactions(),
+      Transaction(id: 'm1', type: TxType.expense, amount: 300, categoryId: 'e_food_market', accountId: 'default', date: now),
+      Transaction(id: 'r1', type: TxType.expense, amount: 200, categoryId: 'e_food_restaurant', accountId: 'default', date: now),
+    ]);
+    await open(tester, const AllTransactionsScreen(), width: 800);
+    await tester.tap(find.text(tr('filter')));
+    await pumpFor(tester);
+    Finder inList(Finder f) => find.descendant(of: find.byKey(CategoryFilterField.listKey), matching: f);
+    Future<void> tapIn(Finder f) async {
+      await tester.ensureVisible(f);
+      await pumpFor(tester, 2);
+      await tester.tap(f);
+      await pumpFor(tester);
+    }
+
+    await tapIn(find.byType(CategoryFilterField));
+    expect(inList(find.text('سوپرمارکت')), findsNothing);
+    final food = find.ancestor(of: inList(find.text('خوراک و خواربار')), matching: find.byType(InkWell)).first;
+    await tapIn(find.descendant(of: food, matching: find.byTooltip(loc('نمایش زیردسته‌ها'))));
+    await tapIn(inList(find.text('رستوران')));
+    await tapIn(find.text(loc('اعمال فیلتر')));
+    // Only the restaurant's entry is left.
+    expect(find.textContaining('رستوران •'), findsOneWidget);
+    expect(find.textContaining('سوپرمارکت'), findsNothing);
+  });
+
   test('what is new: every release not seen yet', () {
     expect(releaseNotesSince(kReleaseNotesVersion), isEmpty);
     expect(releaseNotesSince(kReleaseNotesVersion - 1), hasLength(releaseNoteHistory().first.$2.length));

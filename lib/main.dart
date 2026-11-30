@@ -27,6 +27,7 @@ import 'package:excel/excel.dart' as xls;
 import 'package:share_plus/share_plus.dart';
 import 'package:image/image.dart' as img;
 import 'assistant.dart';
+import 'category_filter.dart';
 import 'release_notes.dart';
 import 'sync.dart';
 import 'trial.dart';
@@ -35,6 +36,7 @@ import 'updater.dart';
 
 export 'assistant.dart';
 export 'assistant_data.dart';
+export 'category_filter.dart';
 export 'release_notes.dart';
 export 'trial.dart';
 
@@ -16319,20 +16321,10 @@ class _AllTransactionsScreenState extends State<AllTransactionsScreen> {
                 const SizedBox(height: 16),
                 Text(loc('دسته‌بندی'), style: TextStyle(fontSize: 12, color: Colors.grey.shade600)),
                 const SizedBox(height: 6),
-                DropdownButtonFormField<String?>(
-                  initialValue: localCategory,
+                CategoryFilterField(
+                  categories: categories,
+                  value: localCategory,
                   decoration: const InputDecoration(border: OutlineInputBorder(), isDense: true, contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 12)),
-                  items: [
-                    DropdownMenuItem(value: null, child: Text(loc('همه‌ی دسته‌بندی‌ها'))),
-                    ...categoriesInHierarchicalOrder(categories, TxType.expense).map((c) => DropdownMenuItem(
-                          value: c.id,
-                          child: Text(c.parentId == null ? c.name : '　　${c.name}'),
-                        )),
-                    ...categoriesInHierarchicalOrder(categories, TxType.income).map((c) => DropdownMenuItem(
-                          value: c.id,
-                          child: Text(c.parentId == null ? c.name : '　　${c.name}'),
-                        )),
-                  ],
                   onChanged: (v) => setLocal(() => localCategory = v),
                 ),
                 const SizedBox(height: 16),
@@ -16916,14 +16908,19 @@ String topCategoryId(String categoryId, List<Category> categories) {
 /// the last 12 months: a category keeps its color on every chart and in every
 /// period (its color doesn't change with the filters); the others share
 /// [ChartColors.other].
-Map<String, int> categoryColorSlots(List<Transaction> tx, List<Category> categories, bool Function(Transaction t) counts) {
+Map<String, int> categoryColorSlots(
+  List<Transaction> tx,
+  List<Category> categories,
+  bool Function(Transaction t) counts, {
+  String Function(Transaction t)? groupOf,
+}) {
   final now = DateTime.now();
   final since = now.subtract(const Duration(days: 365));
   final totals = <String, double>{};
   for (final t in tx) {
     if (t.type != TxType.expense || t.categoryId.startsWith('_transfer')) continue;
     if (t.date.isBefore(since) || t.date.isAfter(now) || !counts(t)) continue;
-    final id = topCategoryId(t.categoryId, categories);
+    final id = groupOf?.call(t) ?? topCategoryId(t.categoryId, categories);
     totals[id] = (totals[id] ?? 0) + t.amount;
   }
   final ranked = totals.entries.toList()..sort((a, b) => b.value.compareTo(a.value));
@@ -18094,19 +18091,33 @@ class _ReportsScreenState extends State<ReportsScreen> {
     return m.isEmpty ? 'IRT' : m.first.currency;
   }
 
-  Map<Category, double> _expenseByTopCategory(List<Transaction> list, String currency) {
+  /// The breakdown's group of [categoryId]: its main category; with a
+  /// category picked in the filter, the level just under the picked one
+  /// (its subcategory), or the picked category itself for what is filed on
+  /// it directly.
+  String _breakdownKey(String categoryId, Map<String, Category> byId) {
+    final filter = categoryFilter;
+    if (filter == null) return topCategoryId(categoryId, categories);
+    var c = byId[categoryId];
+    final seen = <String>{};
+    while (c != null && seen.add(c.id)) {
+      if (c.id == filter) return filter;
+      if (c.parentId == filter) return c.id;
+      c = c.parentId == null ? null : byId[c.parentId];
+    }
+    return filter;
+  }
+
+  /// Whether the picked category has subcategories (the breakdown then
+  /// shows them).
+  bool get _filterHasChildren => categoryFilter != null && categories.any((c) => c.parentId == categoryFilter);
+
+  Map<Category, double> _expenseByGroup(List<Transaction> list, String currency, Map<String, Category> byId) {
     final map = <String, double>{};
     for (final t in list) {
       if (t.type != TxType.expense) continue;
       if (currencyOf(t.accountId) != currency) continue;
-      final match = categories.where((c) => c.id == t.categoryId).toList();
-      var cat = match.isEmpty ? null : match.first;
-      while (cat?.parentId != null) {
-        final pm = categories.where((c) => c.id == cat!.parentId).toList();
-        if (pm.isEmpty) break;
-        cat = pm.first;
-      }
-      final key = cat?.id ?? '_uncategorized_';
+      final key = _breakdownKey(t.categoryId, byId);
       map[key] = (map[key] ?? 0) + t.amount;
     }
     final result = <Category, double>{};
@@ -18450,14 +18461,24 @@ class _ReportsScreenState extends State<ReportsScreen> {
     final prevIncome = sumFor(prevTx, TxType.income);
     final prevExpense = sumFor(prevTx, TxType.expense);
 
-    final byCategory = _expenseByTopCategory(currentTx, primaryCurrency).entries.toList()
+    final byId = {for (final c in categories) c.id: c};
+    final byCategory = _expenseByGroup(currentTx, primaryCurrency, byId).entries.toList()
       ..sort((a, b) => b.value.compareTo(a.value));
     final byMerchant = _expenseByMerchant(currentTx, primaryCurrency).entries.toList()
       ..sort((a, b) => b.value.compareTo(a.value));
     final expenseTotal = byCategory.fold(0.0, (s, e) => s + e.value);
     // Each category keeps its color in every period (see categoryColorSlots).
-    final slots = categoryColorSlots(tx, categories, (t) => currencyOf(t.accountId) == primaryCurrency);
+    // With a category picked, its subcategories get the colors.
+    final filter = categoryFilter;
+    final slots = categoryColorSlots(
+      tx,
+      categories,
+      (t) => currencyOf(t.accountId) == primaryCurrency && (filter == null || categoryMatchesFilter(t.categoryId, filter, categories)),
+      groupOf: filter == null ? null : (t) => _breakdownKey(t.categoryId, byId),
+    );
     Color colorOf(Category c) => slots[c.id] == null ? colors.other : colors.slot(slots[c.id]!);
+    // What is filed on the picked category itself, next to its subcategories.
+    String groupName(Category c) => c.id == filter && _filterHasChildren ? locf('{0} (بدون زیردسته)', [c.name]) : c.name;
     String percent(double part) => ltr(persianDigits('${(expenseTotal > 0 ? part / expenseTotal * 100 : 0).round()}%'));
 
     // How a figure compares with the period before: arrow, words, and green
@@ -18554,19 +18575,15 @@ class _ReportsScreenState extends State<ReportsScreen> {
             BreakdownRow(
               icon: iconForCategory(e.key, categories),
               color: colorOf(e.key),
-              name: e.key.name,
+              name: groupName(e.key),
               amount: money(e.value),
               fraction: top > 0 ? e.value / top : 0,
               share: percent(e.value),
               onTap: () => _openList(
-                e.key.name,
+                groupName(e.key),
                 currentTx
                     .where((t) =>
-                        t.type == TxType.expense &&
-                        currencyOf(t.accountId) == primaryCurrency &&
-                        (e.key.id == '_uncategorized_'
-                            ? !categories.any((c) => c.id == t.categoryId)
-                            : categoryMatchesFilter(t.categoryId, e.key.id, categories)))
+                        t.type == TxType.expense && currencyOf(t.accountId) == primaryCurrency && _breakdownKey(t.categoryId, byId) == e.key.id)
                     .toList(),
               ),
             ),
@@ -18661,21 +18678,11 @@ class _ReportsScreenState extends State<ReportsScreen> {
     final dropdowns = Row(
       children: [
         Expanded(
-          child: DropdownButtonFormField<String?>(
-            initialValue: categoryFilter,
-            isExpanded: true,
+          // The same field as the filter in All transactions.
+          child: CategoryFilterField(
+            categories: categories,
+            value: categoryFilter,
             decoration: InputDecoration(labelText: loc('دسته‌بندی'), border: const OutlineInputBorder(), isDense: true),
-            // Same order as the filter in All transactions: expense
-            // categories then income ones, each subcategory indented
-            // under its parent.
-            items: [
-              DropdownMenuItem(value: null, child: Text(loc('همه‌ی دسته‌بندی‌ها'))),
-              for (final type in [TxType.expense, TxType.income])
-                ...categoriesInHierarchicalOrder(categories, type).map((c) => DropdownMenuItem(
-                      value: c.id,
-                      child: Text(c.parentId == null ? c.name : '　　${c.name}', overflow: TextOverflow.ellipsis),
-                    )),
-            ],
             onChanged: (v) => setState(() => categoryFilter = v),
           ),
         ),

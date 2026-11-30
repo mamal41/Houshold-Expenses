@@ -1168,4 +1168,9 @@ const Map<String, List<String>> uiTranslations = {
   'کلید با تنظیمات هوش مصنوعی (خواندن رسید با Gemini) یکی است و فقط روی همین دستگاه ذخیره می‌شود.': ['The key is the same as in the AI settings (reading receipts with Gemini) and is stored only on this device.', 'Der Schlüssel ist derselbe wie in den KI-Einstellungen (Belege mit Gemini lesen) und wird nur auf diesem Gerät gespeichert.'],
   'تغییر سرویس، مدل و جستجوی اینترنت از گفتگوی تازه‌ی بعدی اعمال می‌شود.': ['A change of service, model or web search applies from the next new chat.', 'Eine Änderung von Dienst, Modell oder Websuche gilt ab dem nächsten neuen Chat.'],
   'دستیار مالی (هوش مصنوعی)': ['Financial assistant (AI)', 'Finanzassistent (KI)'],
+  'نمایش زیردسته‌ها': ['Show subcategories', 'Unterkategorien zeigen'],
+  'بستن زیردسته‌ها': ['Hide subcategories', 'Unterkategorien ausblenden'],
+  '{0} (بدون زیردسته)': ['{0} (no subcategory)', '{0} (ohne Unterkategorie)'],
+  'گزارش با فیلتر یک دسته: هزینه‌ها به تفکیک زیردسته‌های همان دسته نشان داده می‌شود.': ['Reports filtered by a category break the expenses down by its subcategories.', 'Berichte mit einer Kategorie als Filter schlüsseln die Ausgaben nach ihren Unterkategorien auf.'],
+  'فیلتر دسته‌بندی در گزارش و «همه‌ی تراکنش‌ها»: زیردسته‌های هر دسته‌ی اصلی با فلش کنارش باز و بسته می‌شوند و خود دسته‌ی اصلی هم با یک ضربه انتخاب می‌شود.': ['The category filter in Reports and All transactions: each main category\'s subcategories open and close with the arrow beside it, and a tap picks the main category itself.', 'Der Kategoriefilter in Berichten und Alle Buchungen: die Unterkategorien jeder Hauptkategorie klappen mit dem Pfeil daneben auf und zu, und ein Tippen wählt die Hauptkategorie selbst.'],
 };

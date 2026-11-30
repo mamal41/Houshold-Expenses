@@ -9,10 +9,14 @@ import 'main.dart';
 /// Raised with every Bazaar release that brings something to tell (with
 /// its notes added to [releaseNoteHistory]): after updating, the notes of
 /// every release not seen yet are shown once. A new install shows none.
-const kReleaseNotesVersion = 3;
+const kReleaseNotesVersion = 4;
 
 /// What each release brought, in short lines, the newest first.
 List<(int, List<(IconData, String)>)> releaseNoteHistory() => [
+      (4, [
+        (Icons.account_tree_outlined, loc('گزارش با فیلتر یک دسته: هزینه‌ها به تفکیک زیردسته‌های همان دسته نشان داده می‌شود.')),
+        (Icons.unfold_more, loc('فیلتر دسته‌بندی در گزارش و «همه‌ی تراکنش‌ها»: زیردسته‌های هر دسته‌ی اصلی با فلش کنارش باز و بسته می‌شوند و خود دسته‌ی اصلی هم با یک ضربه انتخاب می‌شود.')),
+      ]),
       (3, [
         (Icons.hub_outlined, loc('خواندن رسید با Claude: اگر از سرویس واسطی استفاده می‌کنید که رابط Anthropic را ارائه می‌کند، آدرس آن را در تنظیمات هوش مصنوعی وارد کنید.')),
       ]),
