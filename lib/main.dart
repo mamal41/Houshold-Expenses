@@ -26,12 +26,15 @@ import 'package:local_auth/local_auth.dart';
 import 'package:excel/excel.dart' as xls;
 import 'package:share_plus/share_plus.dart';
 import 'package:image/image.dart' as img;
+import 'assistant.dart';
 import 'release_notes.dart';
 import 'sync.dart';
 import 'trial.dart';
 import 'ui_translations.dart';
 import 'updater.dart';
 
+export 'assistant.dart';
+export 'assistant_data.dart';
 export 'release_notes.dart';
 export 'trial.dart';
 
@@ -3358,6 +3361,7 @@ class Store {
   static const _openAiModelKey = 'openai_model';
   static const _claudeKey = 'claude_api_key';
   static const _claudeModelKey = 'claude_model';
+  static const _claudeUrlKey = 'claude_base_url';
 
   static Future<AiConfig> loadAiConfig() async {
     final sp = await SharedPreferences.getInstance();
@@ -3375,6 +3379,7 @@ class Store {
       openAiModel: val(_openAiModelKey, AiConfig.defaultOpenAiModel),
       claudeKey: sp.getString(_claudeKey)?.replaceAll(RegExp(r'\s'), '') ?? '',
       claudeModel: val(_claudeModelKey, AiConfig.defaultClaudeModel),
+      claudeBaseUrl: val(_claudeUrlKey, AiConfig.defaultClaudeUrl),
     );
   }
 
@@ -3387,6 +3392,7 @@ class Store {
     await sp.setString(_openAiModelKey, c.openAiModel);
     await sp.setString(_claudeKey, c.claudeKey);
     await sp.setString(_claudeModelKey, c.claudeModel);
+    await sp.setString(_claudeUrlKey, c.claudeBaseUrl);
   }
 
   /// The key of the chosen AI service (empty/null when none is set).
@@ -4700,6 +4706,9 @@ List<AppMenuEntry> appMenuEntries() {
 
   return [
     e(0, Icons.home_outlined, tr('home'), () => const HomeScreen()),
+    // The chat with Claude about one's own data: in the versions outside
+    // Cafe Bazaar (it needs one's own Claude key).
+    if (!kBazaar) e(25, Icons.auto_awesome_outlined, loc('دستیار مالی (Claude)'), () => const FinanceAssistantScreen()),
     e(12, Icons.list_alt, tr('all_transactions'), () => const AllTransactionsScreen(), tr('section_transactions')),
     e(23, Icons.repeat, loc('تراکنش‌های تکرارشونده'), () => const RecurringTransactionsScreen()),
     e(21, Icons.edit_note_outlined, loc('تراکنش‌های پیش‌نویس'), () => const DraftsScreen()),
@@ -5583,6 +5592,7 @@ class _GeminiSettingsScreenState extends State<GeminiSettingsScreen> {
   final openAiModelCtrl = TextEditingController();
   final claudeKeyCtrl = TextEditingController();
   final claudeModelCtrl = TextEditingController();
+  final claudeUrlCtrl = TextEditingController();
   AiProvider provider = AiProvider.gemini;
   bool loading = true;
   bool obscure = true;
@@ -5596,7 +5606,7 @@ class _GeminiSettingsScreenState extends State<GeminiSettingsScreen> {
 
   @override
   void dispose() {
-    for (final c in [geminiCtrl, openAiKeyCtrl, openAiUrlCtrl, openAiModelCtrl, claudeKeyCtrl, claudeModelCtrl]) {
+    for (final c in [geminiCtrl, openAiKeyCtrl, openAiUrlCtrl, openAiModelCtrl, claudeKeyCtrl, claudeModelCtrl, claudeUrlCtrl]) {
       c.dispose();
     }
     super.dispose();
@@ -5611,6 +5621,7 @@ class _GeminiSettingsScreenState extends State<GeminiSettingsScreen> {
     openAiModelCtrl.text = c.openAiModel;
     claudeKeyCtrl.text = c.claudeKey;
     claudeModelCtrl.text = c.claudeModel;
+    claudeUrlCtrl.text = c.claudeBaseUrl;
     setState(() => loading = false);
   }
 
@@ -5622,6 +5633,7 @@ class _GeminiSettingsScreenState extends State<GeminiSettingsScreen> {
         openAiModel: openAiModelCtrl.text.trim().isEmpty ? AiConfig.defaultOpenAiModel : openAiModelCtrl.text.trim(),
         claudeKey: claudeKeyCtrl.text.trim(),
         claudeModel: claudeModelCtrl.text.trim().isEmpty ? AiConfig.defaultClaudeModel : claudeModelCtrl.text.trim(),
+        claudeBaseUrl: claudeUrlCtrl.text.trim().isEmpty ? AiConfig.defaultClaudeUrl : claudeUrlCtrl.text.trim(),
       );
 
   Future<void> _save() async {
@@ -5765,6 +5777,8 @@ class _GeminiSettingsScreenState extends State<GeminiSettingsScreen> {
             ),
             gap,
             _textField(claudeModelCtrl, loc('نام مدل'), AiConfig.defaultClaudeModel),
+            gap,
+            _textField(claudeUrlCtrl, loc('آدرس API (اختیاری)'), AiConfig.defaultClaudeUrl),
             gap,
             _keyField(claudeKeyCtrl, 'Claude API Key'),
           ],
@@ -7160,6 +7174,7 @@ class AiConfig {
   static const defaultOpenAiUrl = 'https://api.openai.com/v1';
   static const defaultOpenAiModel = 'gpt-4o-mini';
   static const defaultClaudeModel = 'claude-opus-5-5';
+  static const defaultClaudeUrl = 'https://api.anthropic.com';
 
   final AiProvider provider;
   final String geminiKey;
@@ -7168,6 +7183,7 @@ class AiConfig {
   final String openAiModel;
   final String claudeKey;
   final String claudeModel;
+  final String claudeBaseUrl;
 
   const AiConfig({
     this.provider = AiProvider.gemini,
@@ -7177,6 +7193,7 @@ class AiConfig {
     this.openAiModel = defaultOpenAiModel,
     this.claudeKey = '',
     this.claudeModel = defaultClaudeModel,
+    this.claudeBaseUrl = defaultClaudeUrl,
   });
 
   String get activeKey => switch (provider) {
@@ -7195,7 +7212,34 @@ class AiConfig {
     if (base.endsWith('/chat/completions')) return base;
     return '$base/chat/completions';
   }
+
+  /// The Messages API address of Claude: Anthropic's own, or a gateway
+  /// that offers the same API (pasted with or without /v1/messages).
+  String get claudeMessagesUrl => claudeMessagesUrlOf(claudeBaseUrl);
+
+  /// Whether Claude is reached at Anthropic's own address (a gateway may
+  /// not take the newer request options).
+  bool get claudeIsOfficial => isOfficialClaudeUrl(claudeBaseUrl);
 }
+
+/// The Messages API address for a Claude base address (see
+/// [AiConfig.claudeMessagesUrl]).
+String claudeMessagesUrlOf(String baseUrl) {
+  var base = baseUrl.trim();
+  if (base.isEmpty) base = AiConfig.defaultClaudeUrl;
+  while (base.endsWith('/')) {
+    base = base.substring(0, base.length - 1);
+  }
+  if (base.endsWith('/v1/messages')) return base;
+  if (base.endsWith('/v1')) return '$base/messages';
+  return '$base/v1/messages';
+}
+
+/// Whether [baseUrl] is Anthropic's own API address.
+bool isOfficialClaudeUrl(String baseUrl) => Uri.tryParse(claudeMessagesUrlOf(baseUrl))?.host == 'api.anthropic.com';
+
+/// The version of Anthropic's API the requests are written for.
+const kAnthropicVersion = '2026-10-21';
 
 const _jsonOnly = '\n\nAnswer with the JSON object only: no markdown fences and no other text.';
 
@@ -7293,8 +7337,12 @@ Future<String> aiChat(AiConfig cfg, String prompt, {String? imagePath}) async {
   final Map<String, String> headers;
   final Map<String, dynamic> body;
   if (cfg.provider == AiProvider.claude) {
-    uri = Uri.parse('https://api.anthropic.com/v1/messages');
-    headers = {'x-api-key': cfg.claudeKey, 'anthropic-version': '2026-10-21', 'content-type': 'application/json'};
+    final url = Uri.tryParse(cfg.claudeMessagesUrl);
+    if (url == null || !url.hasScheme || url.host.isEmpty) {
+      throw GeminiException(loc('آدرس سرویس هوش مصنوعی در تنظیمات درست نیست.'), cfg.claudeBaseUrl);
+    }
+    uri = url;
+    headers = {'x-api-key': cfg.claudeKey, 'anthropic-version': kAnthropicVersion, 'content-type': 'application/json'};
     body = claudeRequestBody(cfg.claudeModel, prompt, imageB64: b64, mime: mime);
   } else {
     final url = Uri.tryParse(cfg.openAiChatUrl);

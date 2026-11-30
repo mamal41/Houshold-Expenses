@@ -9,10 +9,13 @@ import 'main.dart';
 /// Raised with every Bazaar release that brings something to tell (with
 /// its notes added to [releaseNoteHistory]): after updating, the notes of
 /// every release not seen yet are shown once. A new install shows none.
-const kReleaseNotesVersion = 2;
+const kReleaseNotesVersion = 3;
 
 /// What each release brought, in short lines, the newest first.
 List<(int, List<(IconData, String)>)> releaseNoteHistory() => [
+      (3, [
+        (Icons.hub_outlined, loc('خواندن رسید با Claude: اگر از سرویس واسطی استفاده می‌کنید که رابط Anthropic را ارائه می‌کند، آدرس آن را در تنظیمات هوش مصنوعی وارد کنید.')),
+      ]),
       (2, [
         (Icons.date_range_outlined, loc('گزارش هر ماه، هر فصل، هر سال یا هر بازه‌ی دلخواه: با دکمه‌های کنار نام دوره، یا با زدن نام آن و انتخاب از فهرست.')),
         (Icons.bar_chart_outlined, loc('نمودار درآمد و هزینه‌ی ۶ ماه در صفحه‌ی گزارش؛ با دکمه‌ها ماه‌های قبل و بعد را ببینید و با زدن هر ماه، گزارش همان ماه را.')),
