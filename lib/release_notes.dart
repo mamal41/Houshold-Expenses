@@ -6,18 +6,30 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'main.dart';
 
-/// Raised with every Bazaar release that brings something to tell (and
-/// [releaseNotes] rewritten): the notes are shown once after updating to a
-/// version with a higher number. A new install shows none.
-const kReleaseNotesVersion = 1;
+/// Raised with every Bazaar release that brings something to tell (with
+/// its notes added to [releaseNoteHistory]): after updating, the notes of
+/// every release not seen yet are shown once. A new install shows none.
+const kReleaseNotesVersion = 2;
 
-/// What the release numbered [kReleaseNotesVersion] brings, in short lines.
-List<(IconData, String)> releaseNotes() => [
-      (Icons.notifications_active_outlined, loc('یادآوری‌ها مطمئن‌تر شدند: بعد از هر تغییر، بازیابی پشتیبان یا ورود اطلاعات، فوراً دوباره تنظیم می‌شوند، و برای هر قسط تا ۵ یادآوری بعدی از پیش آماده است.')),
-      (Icons.tune_outlined, loc('هر نوع اعلان (یادآوری اقساط، مهلت مرجوعی، هزینه‌ی غیرعادی، اهداف هزینه) جدا در تنظیمات اندروید قابل خاموش کردن است.')),
-      (Icons.backup_outlined, loc('پشتیبان حالا اهداف هزینه، اهداف پس‌انداز، واریزها، لیست‌های خرید و نرخ ارزها را هم دارد.')),
-      (Icons.move_down_outlined, loc('دریافت اطلاعات از نسخه‌ی آزمایشی، یا باز کردن فایل پشتیبان مستقیماً از تلگرام و مدیر فایل.')),
-      (Icons.event_repeat_outlined, loc('با روشن کردن یادآوری اقساط، «۱ روز قبل از هر قسط» از پیش انتخاب می‌شود.')),
+/// What each release brought, in short lines, the newest first.
+List<(int, List<(IconData, String)>)> releaseNoteHistory() => [
+      (2, [
+        (Icons.date_range_outlined, loc('گزارش هر ماه، هر فصل، هر سال یا هر بازه‌ی دلخواه: با دکمه‌های کنار نام دوره، یا با زدن نام آن و انتخاب از فهرست.')),
+        (Icons.bar_chart_outlined, loc('نمودار درآمد و هزینه‌ی ۶ ماه در صفحه‌ی گزارش؛ با دکمه‌ها ماه‌های قبل و بعد را ببینید و با زدن هر ماه، گزارش همان ماه را.')),
+      ]),
+      (1, [
+        (Icons.notifications_active_outlined, loc('یادآوری‌ها مطمئن‌تر شدند: بعد از هر تغییر، بازیابی پشتیبان یا ورود اطلاعات، فوراً دوباره تنظیم می‌شوند، و برای هر قسط تا ۵ یادآوری بعدی از پیش آماده است.')),
+        (Icons.tune_outlined, loc('هر نوع اعلان (یادآوری اقساط، مهلت مرجوعی، هزینه‌ی غیرعادی، اهداف هزینه) جدا در تنظیمات اندروید قابل خاموش کردن است.')),
+        (Icons.backup_outlined, loc('پشتیبان حالا اهداف هزینه، اهداف پس‌انداز، واریزها، لیست‌های خرید و نرخ ارزها را هم دارد.')),
+        (Icons.move_down_outlined, loc('دریافت اطلاعات از نسخه‌ی آزمایشی، یا باز کردن فایل پشتیبان مستقیماً از تلگرام و مدیر فایل.')),
+        (Icons.event_repeat_outlined, loc('با روشن کردن یادآوری اقساط، «۱ روز قبل از هر قسط» از پیش انتخاب می‌شود.')),
+      ]),
+    ];
+
+/// The notes of every release after the one numbered [seen], newest first.
+List<(IconData, String)> releaseNotesSince(int seen) => [
+      for (final (version, notes) in releaseNoteHistory())
+        if (version > seen) ...notes,
     ];
 
 /// Whether the app had been used before this start (decided at the start,
@@ -37,11 +49,13 @@ Future<void> maybeShowReleaseNotes(BuildContext context) async {
   // A new install: nothing has changed for this person.
   if (seen == null && !usedBeforeThisStart) return;
   if ((seen ?? 0) >= kReleaseNotesVersion || !context.mounted) return;
-  await Navigator.push(context, MaterialPageRoute(fullscreenDialog: true, builder: (_) => const ReleaseNotesScreen()));
+  await Navigator.push(context, MaterialPageRoute(fullscreenDialog: true, builder: (_) => ReleaseNotesScreen(since: seen ?? 0)));
 }
 
 class ReleaseNotesScreen extends StatelessWidget {
-  const ReleaseNotesScreen({super.key});
+  /// The notes of the releases after this one are shown.
+  final int since;
+  const ReleaseNotesScreen({this.since = kReleaseNotesVersion - 1, super.key});
 
   @override
   Widget build(BuildContext context) {
@@ -75,7 +89,7 @@ class ReleaseNotesScreen extends StatelessWidget {
             ],
           ),
           const SizedBox(height: 16),
-          for (final (icon, text) in releaseNotes())
+          for (final (icon, text) in releaseNotesSince(since))
             Card(
               child: Padding(
                 padding: const EdgeInsets.all(14),

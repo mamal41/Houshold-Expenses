@@ -12026,7 +12026,9 @@ Future<String> _buildExcelFile() async {
 
 // ============================== Reports ==============================
 
-enum _ReportPreset { thisMonth, lastMonth, thisQuarter, lastQuarter, thisYear, lastYear, custom }
+/// What a report covers: a month, a quarter or a year of the calendar chosen
+/// in Settings, or any range of days.
+enum _ReportPeriod { month, quarter, year, custom }
 
 // ============================== Item search (warranty/returns lookup) ==============================
 
@@ -17660,9 +17662,18 @@ class _ReportsScreenState extends State<ReportsScreen> {
   List<Category> categories = [];
   List<Account> accounts = [];
 
-  _ReportPreset preset = _ReportPreset.thisMonth;
-  DateTime rangeStart = DateTime(DateTime.now().year, DateTime.now().month, 1);
-  DateTime rangeEnd = DateTime.now();
+  _ReportPeriod period = _ReportPeriod.month;
+
+  /// Months, quarters or years back from the current one (0: the current
+  /// one, up to today; -1: the one before).
+  int periodOffset = 0;
+
+  /// A range of days of its own ([_ReportPeriod.custom]).
+  DateTime rangeStart = DateUtils.dateOnly(DateTime.now());
+  DateTime rangeEnd = DateUtils.dateOnly(DateTime.now());
+
+  /// The months chart's last month, in months from this one (0: this month).
+  int chartOffset = 0;
   String? categoryFilter; // category id, null = all
   String? accountFilter; // account id, null = all
   TxType? typeFilter; // null = both
@@ -17671,7 +17682,6 @@ class _ReportsScreenState extends State<ReportsScreen> {
   @override
   void initState() {
     super.initState();
-    rangeStart = calendarMonthOf(DateTime.now()).start;
     _load();
   }
 
@@ -17685,99 +17695,319 @@ class _ReportsScreenState extends State<ReportsScreen> {
     setState(() => loading = false);
   }
 
-  void _applyPreset(_ReportPreset p) {
+  /// A month's place in time (year * 12 + month), in the chosen calendar.
+  static int _monthIndex(DateTime d) {
+    if (currentCalendarSystem.value == CalendarSystem.jalali) {
+      final j = gregorianToJalali(d.year, d.month, d.day);
+      return j[0] * 12 + j[1] - 1;
+    }
+    return d.year * 12 + d.month - 1;
+  }
+
+  /// This month's place in time (see [_monthIndex]).
+  int get _thisMonth => _monthIndex(DateTime.now());
+
+  /// The first month of period [kind] [k] steps from the current one, in
+  /// months from this one, and how many months it has. Quarters and years
+  /// follow the calendar chosen in Settings (a Jalali quarter is a season,
+  /// starting with Farvardin, Tir, Mehr or Dey).
+  (int first, int months) _span(_ReportPeriod kind, int k) {
+    final monthNo = _thisMonth % 12; // 0-11
+    return switch (kind) {
+      _ReportPeriod.month => (k, 1),
+      _ReportPeriod.quarter => (-(monthNo % 3) + 3 * k, 3),
+      _ReportPeriod.year => (-monthNo + 12 * k, 12),
+      _ReportPeriod.custom => (0, 0),
+    };
+  }
+
+  /// The days of period [kind] [k] steps from the current one (the current
+  /// one up to today).
+  DateTimeRange _rangeOf(_ReportPeriod kind, int k) {
     final now = DateTime.now();
-    // Months, quarters and years follow the calendar chosen in settings
-    // (a Jalali quarter starts with Farvardin, Tir, Mehr or Dey).
-    final monthNo = currentCalendarSystem.value == CalendarSystem.jalali
-        ? gregorianToJalali(now.year, now.month, now.day)[1]
-        : now.month;
-    final intoQuarter = (monthNo - 1) % 3;
-    final intoYear = monthNo - 1;
+    final (first, months) = _span(kind, k);
+    final start = calendarMonthOf(now, first).start;
+    final end = k >= 0 ? DateUtils.dateOnly(now) : calendarMonthOf(now, first + months - 1).end;
+    return DateTimeRange(start: start, end: end);
+  }
+
+  /// The days the report covers.
+  DateTimeRange get _range =>
+      period == _ReportPeriod.custom ? DateTimeRange(start: rangeStart, end: rangeEnd) : _rangeOf(period, periodOffset);
+
+  /// Days from [a] to [b] (calendar days, whatever the clock change).
+  static int _daysBetween(DateTime a, DateTime b) =>
+      (DateTime(b.year, b.month, b.day).difference(DateTime(a.year, a.month, a.day)).inHours / 24).round();
+
+  /// The period the figures are compared with: the one before - for the
+  /// current one, still running, the same stretch of the one before (the
+  /// 1st-9th of this month against the 1st-9th of last month, not the nine
+  /// days just before) - and for a range of days of its own the same number
+  /// of days right before it.
+  DateTimeRange get _previousRange {
+    final cur = _range;
+    final days = _daysBetween(cur.start, cur.end);
+    if (period == _ReportPeriod.custom) {
+      final prevEnd = DateTime(cur.start.year, cur.start.month, cur.start.day - 1);
+      return DateTimeRange(start: DateTime(prevEnd.year, prevEnd.month, prevEnd.day - days), end: prevEnd);
+    }
+    final prev = _rangeOf(period, periodOffset - 1);
+    if (periodOffset < 0) return prev;
+    var end = DateTime(prev.start.year, prev.start.month, prev.start.day + days);
+    if (end.isAfter(prev.end)) end = prev.end;
+    return DateTimeRange(start: prev.start, end: end);
+  }
+
+  /// The months chart follows the report: it ends with the report's last
+  /// month.
+  void _chartToPeriod() {
+    chartOffset = min(0, _monthIndex(_range.end) - _thisMonth);
+  }
+
+  void _setPeriod(_ReportPeriod kind, int k) {
     setState(() {
-      preset = p;
-      switch (p) {
-        case _ReportPreset.thisMonth:
-          rangeStart = calendarMonthOf(now).start;
-          rangeEnd = now;
-          break;
-        case _ReportPreset.lastMonth:
-          rangeStart = calendarMonthOf(now, -1).start;
-          rangeEnd = calendarMonthOf(now, -1).end;
-          break;
-        case _ReportPreset.thisQuarter:
-          rangeStart = calendarMonthOf(now, -intoQuarter).start;
-          rangeEnd = now;
-          break;
-        case _ReportPreset.lastQuarter:
-          rangeStart = calendarMonthOf(now, -intoQuarter - 3).start;
-          rangeEnd = calendarMonthOf(now, -intoQuarter - 1).end;
-          break;
-        case _ReportPreset.thisYear:
-          rangeStart = calendarMonthOf(now, -intoYear).start;
-          rangeEnd = now;
-          break;
-        case _ReportPreset.lastYear:
-          rangeStart = calendarMonthOf(now, -intoYear - 12).start;
-          rangeEnd = calendarMonthOf(now, -intoYear - 1).end;
-          break;
-        case _ReportPreset.custom:
-          break;
-      }
+      period = kind;
+      periodOffset = min(0, k);
+      _chartToPeriod();
     });
   }
 
+  /// One period later ([step] 1) or earlier (-1); a range of days of its
+  /// own moves by its length.
+  void _step(int step) {
+    if (period != _ReportPeriod.custom) {
+      _setPeriod(period, periodOffset + step);
+      return;
+    }
+    final length = _daysBetween(rangeStart, rangeEnd) + 1;
+    final today = DateUtils.dateOnly(DateTime.now());
+    var end = DateTime(rangeEnd.year, rangeEnd.month, rangeEnd.day + step * length);
+    if (end.isAfter(today)) end = today;
+    setState(() {
+      rangeEnd = end;
+      rangeStart = DateTime(end.year, end.month, end.day - length + 1);
+      _chartToPeriod();
+    });
+  }
+
+  /// Whether there is a later period to step to (not past today).
+  bool get _canStepLater =>
+      period == _ReportPeriod.custom ? rangeEnd.isBefore(DateUtils.dateOnly(DateTime.now())) : periodOffset < 0;
+
+  /// The kind of period chosen: the current one of it (a range of days of
+  /// its own is picked first).
+  Future<void> _setKind(_ReportPeriod kind) async {
+    if (kind == _ReportPeriod.custom) {
+      await _pickCustomRange();
+      return;
+    }
+    _setPeriod(kind, 0);
+  }
+
   Future<void> _pickCustomRange() async {
+    final cur = _range;
     final picked = await showAppDateRangePicker(
       context: context,
       firstDate: DateTime(2015),
       lastDate: DateTime.now(),
-      initialDateRange: DateTimeRange(start: rangeStart, end: rangeEnd),
+      initialDateRange: DateTimeRange(start: cur.start, end: cur.end),
     );
     if (picked == null) return;
     setState(() {
-      preset = _ReportPreset.custom;
-      rangeStart = picked.start;
-      rangeEnd = picked.end;
+      period = _ReportPeriod.custom;
+      rangeStart = DateUtils.dateOnly(picked.start);
+      rangeEnd = DateUtils.dateOnly(picked.end);
+      _chartToPeriod();
     });
   }
 
-  /// The period the figures are compared with: the same stretch of the
-  /// month, quarter or year before (the 1st-2nd of this month against the
-  /// 1st-2nd of last month - not the two days just before), and for a custom
-  /// range the same number of days right before it.
-  DateTimeRange get _previousRange {
-    final now = DateTime.now();
-    final monthNo = currentCalendarSystem.value == CalendarSystem.jalali
-        ? gregorianToJalali(now.year, now.month, now.day)[1]
-        : now.month;
-    final intoQuarter = (monthNo - 1) % 3;
-    final intoYear = monthNo - 1;
-    final days = DateTime(rangeEnd.year, rangeEnd.month, rangeEnd.day).difference(DateTime(rangeStart.year, rangeStart.month, rangeStart.day)).inDays;
-    DateTimeRange sameStretch(DateTime start, DateTime periodEnd) {
-      var end = DateTime(start.year, start.month, start.day + days);
-      if (end.isAfter(periodEnd)) end = periodEnd;
-      return DateTimeRange(start: start, end: end);
+  /// The year of the oldest transaction (in the chosen calendar) - how far
+  /// back the pickers go.
+  int get _firstYear {
+    var first = _thisMonth;
+    for (final t in tx) {
+      final i = _monthIndex(t.date);
+      if (i < first) first = i;
     }
+    return first ~/ 12;
+  }
 
-    DateTimeRange months(int from, int to) => DateTimeRange(start: calendarMonthOf(now, from).start, end: calendarMonthOf(now, to).end);
-    switch (preset) {
-      case _ReportPreset.thisMonth:
-        return sameStretch(calendarMonthOf(now, -1).start, calendarMonthOf(now, -1).end);
-      case _ReportPreset.lastMonth:
-        return months(-2, -2);
-      case _ReportPreset.thisQuarter:
-        return sameStretch(calendarMonthOf(now, -intoQuarter - 3).start, calendarMonthOf(now, -intoQuarter - 1).end);
-      case _ReportPreset.lastQuarter:
-        return months(-intoQuarter - 6, -intoQuarter - 4);
-      case _ReportPreset.thisYear:
-        return sameStretch(calendarMonthOf(now, -intoYear - 12).start, calendarMonthOf(now, -intoYear - 1).end);
-      case _ReportPreset.lastYear:
-        return months(-intoYear - 24, -intoYear - 13);
-      case _ReportPreset.custom:
-        final prevEnd = DateTime(rangeStart.year, rangeStart.month, rangeStart.day - 1);
-        return DateTimeRange(start: DateTime(prevEnd.year, prevEnd.month, prevEnd.day - days), end: prevEnd);
+  /// The name of the month numbered [m] (1-12) in the chosen calendar.
+  static String _monthName(int m) =>
+      currentCalendarSystem.value == CalendarSystem.jalali ? _jalaliMonthNames[m - 1] : _gregorianMonthNames[m - 1];
+
+  /// A quarter's name: the season in the Jalali calendar, Q1-Q4 otherwise
+  /// ([q] 0-3).
+  static String _quarterName(int q) => currentCalendarSystem.value == CalendarSystem.jalali
+      ? [loc('بهار'), loc('تابستان'), loc('پاییز'), loc('زمستان')][q]
+      : [loc('سه‌ماهه‌ی اول'), loc('سه‌ماهه‌ی دوم'), loc('سه‌ماهه‌ی سوم'), loc('سه‌ماهه‌ی چهارم')][q];
+
+  /// The months of quarter [q] (0-3): "Mehr to Azar".
+  static String _quarterMonths(int q) => locf('{0} تا {1}', [_monthName(q * 3 + 1), _monthName(q * 3 + 3)]);
+
+  /// What the report covers, in words ("Azar 1405", "Autumn 1405", "1405"),
+  /// and a second line where that helps.
+  (String, String?) get _periodLabel {
+    final (first, _) = _span(period, periodOffset);
+    final firstMonth = _thisMonth + first;
+    final year = persianDigits('${firstMonth ~/ 12}');
+    return switch (period) {
+      _ReportPeriod.month => ('${_monthName(firstMonth % 12 + 1)} $year', null),
+      _ReportPeriod.quarter => ('${_quarterName(firstMonth % 12 ~/ 3)} $year', _quarterMonths(firstMonth % 12 ~/ 3)),
+      _ReportPeriod.year => (year, null),
+      _ReportPeriod.custom => (
+          locf('{0} تا {1}', [formatDate(rangeStart), formatDate(rangeEnd)]),
+          locf('{0} روز', [persianDigits('${_daysBetween(rangeStart, rangeEnd) + 1}')]),
+        ),
+    };
+  }
+
+  /// Picks any month, quarter or year (or range of days) to report on.
+  Future<void> _pickPeriod() async {
+    if (period == _ReportPeriod.custom) {
+      await _pickCustomRange();
+      return;
     }
+    final thisMonth = _thisMonth;
+    final firstYear = _firstYear;
+    final (first, _) = _span(period, periodOffset);
+    var year = (thisMonth + first) ~/ 12;
+    final picked = await showDialog<int>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(builder: (ctx, setLocal) {
+        final scheme = Theme.of(ctx).colorScheme;
+        // One choice: selected (the period shown now) or not, and disabled
+        // when it hasn't begun yet.
+        Widget choice(String label, String? sub, int firstMonth, int offset) {
+          final selected = offset == periodOffset;
+          final future = firstMonth > thisMonth;
+          return Material(
+            color: selected ? scheme.primaryContainer : scheme.surfaceContainerHighest.withValues(alpha: future ? 0.3 : 1),
+            borderRadius: BorderRadius.circular(12),
+            child: InkWell(
+              borderRadius: BorderRadius.circular(12),
+              onTap: future ? null : () => Navigator.pop(ctx, offset),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 10),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Text(
+                      label,
+                      textAlign: TextAlign.center,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                        color: future ? scheme.onSurface.withValues(alpha: 0.38) : (selected ? scheme.onPrimaryContainer : scheme.onSurface),
+                      ),
+                    ),
+                    if (sub != null)
+                      Text(sub,
+                          textAlign: TextAlign.center,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(fontSize: 11, color: scheme.onSurfaceVariant.withValues(alpha: future ? 0.38 : 1))),
+                  ],
+                ),
+              ),
+            ),
+          );
+        }
+
+        // Rows of choices, each as tall as its text needs (larger system
+        // fonts too).
+        Widget grid(int columns, List<Widget> children) => Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                for (var r = 0; r < children.length; r += columns) ...[
+                  if (r > 0) const SizedBox(height: 8),
+                  IntrinsicHeight(
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        for (var c = 0; c < columns; c++) ...[
+                          if (c > 0) const SizedBox(width: 8),
+                          Expanded(child: r + c < children.length ? children[r + c] : const SizedBox()),
+                        ],
+                      ],
+                    ),
+                  ),
+                ],
+              ],
+            );
+
+        final Widget body;
+        switch (period) {
+          case _ReportPeriod.month:
+            body = grid(3, [
+              for (var m = 1; m <= 12; m++) choice(_monthName(m), null, year * 12 + m - 1, year * 12 + m - 1 - thisMonth),
+            ]);
+          case _ReportPeriod.quarter:
+            final thisQuarterFirst = thisMonth - thisMonth % 12 % 3;
+            body = grid(2, [
+              for (var q = 0; q < 4; q++)
+                choice(_quarterName(q), _quarterMonths(q), year * 12 + q * 3, (year * 12 + q * 3 - thisQuarterFirst) ~/ 3),
+            ]);
+          case _ReportPeriod.year:
+          case _ReportPeriod.custom:
+            final thisYear = thisMonth ~/ 12;
+            body = grid(3, [
+              for (var y = thisYear; y >= min(firstYear, thisYear - 1); y--) choice(persianDigits('$y'), null, y * 12, y - thisYear),
+            ]);
+        }
+        final title = switch (period) {
+          _ReportPeriod.month => loc('انتخاب ماه'),
+          _ReportPeriod.quarter => loc('انتخاب فصل'),
+          _ => loc('انتخاب سال'),
+        };
+        final current = switch (period) {
+          _ReportPeriod.month => loc('این ماه'),
+          _ReportPeriod.quarter => loc('این فصل'),
+          _ => loc('امسال'),
+        };
+        return AlertDialog(
+          title: Text(title),
+          content: SizedBox(
+            width: 340,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                // The year, for months and quarters (a later year on the
+                // side of the later months, as everywhere in the app).
+                if (period != _ReportPeriod.year)
+                  Row(
+                    children: [
+                      IconButton(
+                        icon: const Icon(Icons.chevron_left),
+                        tooltip: loc('سال بعد'),
+                        onPressed: year < thisMonth ~/ 12 ? () => setLocal(() => year++) : null,
+                      ),
+                      Expanded(
+                        child: Text(persianDigits('$year'), textAlign: TextAlign.center, style: Theme.of(ctx).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700)),
+                      ),
+                      IconButton(
+                        icon: const Icon(Icons.chevron_right),
+                        tooltip: loc('سال قبل'),
+                        onPressed: year > min(firstYear, thisMonth ~/ 12 - 1) ? () => setLocal(() => year--) : null,
+                      ),
+                    ],
+                  ),
+                const SizedBox(height: 8),
+                body,
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, 0), child: Text(current)),
+            TextButton(onPressed: () => Navigator.pop(ctx), child: Text(tr('cancel'))),
+          ],
+        );
+      }),
+    );
+    if (picked == null) return;
+    _setPeriod(period, picked);
   }
 
   bool _matchesFilters(Transaction t) {
@@ -17853,15 +18083,291 @@ class _ReportsScreenState extends State<ReportsScreen> {
     await _load();
   }
 
-  String _presetLabel(_ReportPreset p) => switch (p) {
-        _ReportPreset.thisMonth => loc('این ماه'),
-        _ReportPreset.lastMonth => loc('ماه قبل'),
-        _ReportPreset.thisQuarter => loc('این فصل'),
-        _ReportPreset.lastQuarter => loc('فصل قبل'),
-        _ReportPreset.thisYear => loc('امسال'),
-        _ReportPreset.lastYear => loc('پارسال'),
-        _ReportPreset.custom => loc('بازه‌ی دلخواه'),
-      };
+  /// The period of the report: month, quarter, year or a range of days of
+  /// its own; the one before or after with the buttons at its sides (a later
+  /// one on the side of the later months, as everywhere in the app), any
+  /// other picked from a list by tapping its name.
+  Widget _periodCard(BuildContext context, DateTimeRange range, DateTimeRange prevRange) {
+    final scheme = Theme.of(context).colorScheme;
+    final muted = TextStyle(fontSize: 12, color: scheme.onSurfaceVariant);
+    final (label, sub) = _periodLabel;
+    final (later, earlier, current) = switch (period) {
+      _ReportPeriod.month => (loc('ماه بعد'), loc('ماه قبل'), loc('برو به این ماه')),
+      _ReportPeriod.quarter => (loc('فصل بعد'), loc('فصل قبل'), loc('برو به این فصل')),
+      _ReportPeriod.year => (loc('سال بعد'), loc('سال قبل'), loc('برو به امسال')),
+      _ReportPeriod.custom => (loc('بازه‌ی بعد'), loc('بازه‌ی قبل'), null),
+    };
+    return Card(
+      margin: EdgeInsets.zero,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(12, 12, 12, 10),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            SegmentedButton<_ReportPeriod>(
+              showSelectedIcon: false,
+              style: const ButtonStyle(visualDensity: VisualDensity.compact),
+              segments: [
+                ButtonSegment(value: _ReportPeriod.month, label: Text(loc('ماه'))),
+                ButtonSegment(value: _ReportPeriod.quarter, label: Text(loc('فصل'))),
+                ButtonSegment(value: _ReportPeriod.year, label: Text(loc('سال'))),
+                ButtonSegment(value: _ReportPeriod.custom, label: Text(loc('دلخواه'), maxLines: 1, overflow: TextOverflow.ellipsis)),
+              ],
+              selected: {period},
+              onSelectionChanged: (sel) => _setKind(sel.first),
+            ),
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                IconButton(
+                  icon: const Icon(Icons.chevron_left),
+                  tooltip: later,
+                  onPressed: _canStepLater ? () => _step(1) : null,
+                ),
+                Expanded(
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(12),
+                    onTap: _pickPeriod,
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 4),
+                      child: Column(
+                        children: [
+                          Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Flexible(
+                                child: Text(
+                                  label,
+                                  textAlign: TextAlign.center,
+                                  style: Theme.of(context).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700),
+                                ),
+                              ),
+                              Icon(Icons.arrow_drop_down, color: scheme.onSurfaceVariant),
+                            ],
+                          ),
+                          if (sub != null) Text(sub, style: muted, textAlign: TextAlign.center),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+                IconButton(
+                  icon: const Icon(Icons.chevron_right),
+                  tooltip: earlier,
+                  onPressed: () => _step(-1),
+                ),
+              ],
+            ),
+            if (current != null && periodOffset < 0)
+              Center(
+                child: TextButton.icon(
+                  onPressed: () => _setPeriod(period, 0),
+                  icon: const Icon(Icons.today_outlined, size: 16),
+                  label: Text(current),
+                  style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
+                ),
+              ),
+            const SizedBox(height: 4),
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Padding(padding: const EdgeInsets.only(top: 1), child: Icon(Icons.event_outlined, size: 15, color: scheme.onSurfaceVariant)),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    '${locf('{0} تا {1}', [formatDate(range.start), formatDate(range.end)])} • '
+                    '${locf('مقایسه با {0} تا {1}', [formatDate(prevRange.start), formatDate(prevRange.end)])}',
+                    style: muted,
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// Income and expense of each of six months, side by side; the months
+  /// move like the Upcoming payments chart (the button on the side of the
+  /// later months shows a later month, the other an earlier one). Tapping a
+  /// month shows its report; the report's months are highlighted.
+  Widget _monthsChart(BuildContext context, String currency, DateTimeRange range) {
+    const count = 6;
+    final colors = ChartColors.of(context);
+    final scheme = Theme.of(context).colorScheme;
+    final thisMonth = _thisMonth;
+    final last = thisMonth + chartOffset;
+    final first = last - count + 1;
+    final todayEnd = DateUtils.dateOnly(DateTime.now()).add(const Duration(days: 1));
+    final income = List<double>.filled(count, 0);
+    final expense = List<double>.filled(count, 0);
+    var oldest = thisMonth;
+    for (final t in tx) {
+      if (!t.date.isBefore(todayEnd)) continue; // only what happened
+      final m = _monthIndex(t.date);
+      if (m < oldest) oldest = m;
+      if (!_matchesFilters(t) || currencyOf(t.accountId) != currency) continue;
+      final i = m - first;
+      if (i < 0 || i >= count) continue;
+      if (t.type == TxType.income) {
+        income[i] += t.amount;
+      } else {
+        expense[i] += t.amount;
+      }
+    }
+    final showIncome = typeFilter != TxType.expense;
+    final showExpense = typeFilter != TxType.income;
+    var top = 0.0;
+    for (var i = 0; i < count; i++) {
+      if (showIncome) top = max(top, income[i]);
+      if (showExpense) top = max(top, expense[i]);
+    }
+    final reportFirst = _monthIndex(range.start);
+    final reportLast = _monthIndex(range.end);
+    const barArea = 118.0;
+
+    Widget bar(double v, Color color, bool strong) => Expanded(
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.end,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Text(
+                  v > 0 ? ltr(formatMoneyCompact(v, currency)) : '',
+                  maxLines: 1,
+                  style: TextStyle(fontSize: 10, fontWeight: FontWeight.w600, color: scheme.onSurfaceVariant),
+                ),
+              ),
+              const SizedBox(height: 2),
+              Container(
+                height: top <= 0 || v <= 0 ? 0 : max(3.0, barArea * v / top),
+                margin: const EdgeInsets.symmetric(horizontal: 1.5),
+                decoration: BoxDecoration(
+                  color: strong ? color : color.withValues(alpha: 0.45),
+                  borderRadius: const BorderRadius.vertical(top: Radius.circular(4)),
+                ),
+              ),
+            ],
+          ),
+        );
+
+    Widget legend(Color color, String text) => Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(width: 10, height: 10, decoration: BoxDecoration(color: color, borderRadius: BorderRadius.circular(3))),
+            const SizedBox(width: 5),
+            Text(text, style: TextStyle(fontSize: 12, color: scheme.onSurfaceVariant)),
+          ],
+        );
+
+    return Card(
+      margin: EdgeInsets.zero,
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                IconButton(
+                  icon: const Icon(Icons.chevron_left, size: 20),
+                  tooltip: loc('یک ماه بعد'),
+                  onPressed: chartOffset < 0 ? () => setState(() => chartOffset++) : null,
+                  visualDensity: VisualDensity.compact,
+                ),
+                Expanded(
+                  child: Text(loc('درآمد و هزینه‌ی هر ماه'), style: Theme.of(context).textTheme.titleSmall, textAlign: TextAlign.center),
+                ),
+                IconButton(
+                  icon: const Icon(Icons.chevron_right, size: 20),
+                  tooltip: loc('یک ماه قبل'),
+                  onPressed: first > oldest ? () => setState(() => chartOffset--) : null,
+                  visualDensity: VisualDensity.compact,
+                ),
+              ],
+            ),
+            Text(
+              loc('برای دیدن گزارش هر ماه، روی آن بزنید.'),
+              style: TextStyle(fontSize: 11, color: scheme.onSurfaceVariant),
+              textAlign: TextAlign.center,
+            ),
+            const SizedBox(height: 6),
+            Wrap(
+              alignment: WrapAlignment.center,
+              spacing: 16,
+              children: [
+                if (showIncome) legend(colors.good, loc('درآمد')),
+                if (showExpense) legend(colors.bad, loc('هزینه')),
+              ],
+            ),
+            const SizedBox(height: 8),
+            if (top <= 0)
+              SizedBox(
+                height: barArea + 50,
+                child: Center(child: Text(loc('داده‌ای برای نمایش نیست.'), style: TextStyle(color: scheme.onSurfaceVariant))),
+              )
+            else
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.end,
+                children: [
+                  for (var i = 0; i < count; i++)
+                    () {
+                      final m = first + i;
+                      final inReport = m >= reportFirst && m <= reportLast;
+                      final month = calendarMonthOf(DateTime.now(), m - thisMonth);
+                      return Expanded(
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 2),
+                          child: Material(
+                            color: inReport ? scheme.primary.withValues(alpha: 0.08) : Colors.transparent,
+                            borderRadius: BorderRadius.circular(10),
+                            child: InkWell(
+                              borderRadius: BorderRadius.circular(10),
+                              onTap: () => setState(() {
+                                period = _ReportPeriod.month;
+                                periodOffset = m - thisMonth;
+                              }),
+                              child: Padding(
+                                padding: const EdgeInsets.fromLTRB(3, 6, 3, 4),
+                                child: Column(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    SizedBox(
+                                      height: barArea + 16,
+                                      child: Row(
+                                        crossAxisAlignment: CrossAxisAlignment.end,
+                                        children: [
+                                          if (showIncome) bar(income[i], colors.good, inReport),
+                                          if (showExpense) bar(expense[i], colors.bad, inReport),
+                                        ],
+                                      ),
+                                    ),
+                                    const SizedBox(height: 6),
+                                    Text(
+                                      month.name,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(fontSize: 12, fontWeight: inReport ? FontWeight.w700 : FontWeight.w400),
+                                    ),
+                                    Text(ltr(month.yearText), style: TextStyle(fontSize: 10, color: scheme.onSurfaceVariant)),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      );
+                    }(),
+                ],
+              ),
+          ],
+        ),
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -17869,7 +18375,8 @@ class _ReportsScreenState extends State<ReportsScreen> {
     final colors = ChartColors.of(context);
     final scheme = Theme.of(context).colorScheme;
     final muted = TextStyle(fontSize: 12, color: scheme.onSurfaceVariant);
-    final currentTx = _inRange(DateTimeRange(start: rangeStart, end: rangeEnd));
+    final range = _range;
+    final currentTx = _inRange(range);
     final prevRange = _previousRange;
     final prevTx = _inRange(prevRange);
 
@@ -18138,39 +18645,7 @@ class _ReportsScreenState extends State<ReportsScreen> {
       body: ListView(
         padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
         children: [
-          // The periods in one row (scrolls sideways on a narrow screen).
-          SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            child: Row(
-              children: [
-                for (final p in _ReportPreset.values.where((p) => p != _ReportPreset.custom)) ...[
-                  ChoiceChip(label: Text(_presetLabel(p)), selected: preset == p, onSelected: (_) => _applyPreset(p)),
-                  const SizedBox(width: 8),
-                ],
-                ChoiceChip(
-                  avatar: const Icon(Icons.date_range, size: 18),
-                  label: Text(loc('بازه‌ی دلخواه')),
-                  selected: preset == _ReportPreset.custom,
-                  onSelected: (_) => _pickCustomRange(),
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 8),
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Padding(padding: const EdgeInsets.only(top: 1), child: Icon(Icons.event_outlined, size: 15, color: scheme.onSurfaceVariant)),
-              const SizedBox(width: 6),
-              Expanded(
-                child: Text(
-                  '${locf('{0} تا {1}', [formatDate(rangeStart), formatDate(rangeEnd)])} • '
-                  '${locf('مقایسه با {0} تا {1}', [formatDate(prevRange.start), formatDate(prevRange.end)])}',
-                  style: muted,
-                ),
-              ),
-            ],
-          ),
+          _periodCard(context, range, prevRange),
           const SizedBox(height: 14),
           SegmentedButton<TxType?>(
             segments: [
@@ -18185,17 +18660,26 @@ class _ReportsScreenState extends State<ReportsScreen> {
           const SizedBox(height: 12),
           dropdowns,
           const SizedBox(height: 20),
-          // On a wide computer window the summary and the breakdown side by side.
+          // On a wide computer window the summary (with the months) and the
+          // breakdown side by side.
           if (wide)
             Row(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Expanded(flex: 2, child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: summary)),
+                Expanded(
+                  flex: 2,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [...summary, const SizedBox(height: 20), _monthsChart(context, primaryCurrency, range)],
+                  ),
+                ),
                 if (breakdown != null) ...[const SizedBox(width: 20), Expanded(flex: 3, child: breakdown)],
               ],
             )
           else ...[
             ...summary,
+            const SizedBox(height: 20),
+            _monthsChart(context, primaryCurrency, range),
             if (breakdown != null) ...[const SizedBox(height: 20), breakdown],
           ],
         ],

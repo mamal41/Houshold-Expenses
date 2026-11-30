@@ -131,7 +131,8 @@ void main() {
   });
 
   test('the last two payments, when asked for', () async {
-    final loan = monthly('1700000000000003', from: day(-60), installments: 4, daysBefore: null, lastTwo: true);
+    // (The last two payments at least five weeks ahead, whatever today is.)
+    final loan = monthly('1700000000000003', from: day(-20), installments: 4, daysBefore: null, lastTwo: true);
     await Store.saveTransactions([loan]);
     await plan();
     final dues = computeRecurrenceOccurrences(loan);
