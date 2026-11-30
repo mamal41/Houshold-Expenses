@@ -4706,9 +4706,9 @@ List<AppMenuEntry> appMenuEntries() {
 
   return [
     e(0, Icons.home_outlined, tr('home'), () => const HomeScreen()),
-    // The chat with Claude about one's own data: in the versions outside
-    // Cafe Bazaar (it needs one's own Claude key).
-    if (!kBazaar) e(25, Icons.auto_awesome_outlined, loc('دستیار مالی (Claude)'), () => const FinanceAssistantScreen()),
+    // The chat with Claude or Gemini about one's own data: in the versions
+    // outside Cafe Bazaar (it needs one's own key).
+    if (!kBazaar) e(25, Icons.auto_awesome_outlined, loc('دستیار مالی (هوش مصنوعی)'), () => const FinanceAssistantScreen()),
     e(12, Icons.list_alt, tr('all_transactions'), () => const AllTransactionsScreen(), tr('section_transactions')),
     e(23, Icons.repeat, loc('تراکنش‌های تکرارشونده'), () => const RecurringTransactionsScreen()),
     e(21, Icons.edit_note_outlined, loc('تراکنش‌های پیش‌نویس'), () => const DraftsScreen()),
@@ -6888,6 +6888,14 @@ Future<List<String>> _geminiModelsFor(String key) async {
   final secs = m == null ? null : double.tryParse(m.group(1)!);
   return (daily: daily, retryAfter: secs == null ? null : Duration(milliseconds: (secs * 1000).round()));
 }
+
+/// The Gemini models worth trying for [key], best first (see
+/// [rankGeminiModels]; the list is remembered for a while).
+Future<List<String>> geminiModelsFor(String key) => _geminiModelsFor(key);
+
+/// Whether a Gemini 429 response is about the daily quota, and when to try
+/// again.
+({bool daily, Duration? retryAfter}) parseGeminiQuota(String body) => _parseGeminiQuota(body);
 
 /// [body] as sent to [model]: Gemma models can't be asked for JSON output
 /// (the prompt asks for JSON anyway, and the answer is parsed leniently).

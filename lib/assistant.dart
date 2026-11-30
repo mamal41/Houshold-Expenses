@@ -1,13 +1,15 @@
-// The financial assistant: a chat with Claude inside the app. Claude gets a
-// summary of the person's data with every chat and looks up details with
-// tools that run here on the device (assistant_data.dart); the person's own
-// Claude API key pays for it. Only in the versions outside Cafe Bazaar
-// (GitHub Android and Windows).
+// The financial assistant: a chat with Claude or Gemini inside the app. The
+// model gets a summary of the person's data with every chat and looks up
+// details with tools that run here on the device (assistant_data.dart);
+// the person's own API key pays for it. Only in the versions outside Cafe
+// Bazaar (GitHub Android and Windows).
 //
-// Requests go straight to Anthropic's Messages API (there is no Dart SDK),
-// streamed. A chat's system prompt, tools and request options stay fixed
-// for the whole chat and its history only ever grows - what the API needs
-// to keep Claude's earlier reasoning valid (and its prompt cache warm).
+// Requests go straight to Anthropic's Messages API or Google's Gemini API
+// (there is no Dart SDK for either), streamed. A chat stays with the
+// service it started with; its system prompt, tools and request options
+// stay fixed and its history only ever grows - what both APIs need to keep
+// the model's earlier reasoning valid (Claude's thinking blocks, Gemini's
+// thought signatures), and what keeps the prompt cache warm.
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -23,35 +25,69 @@ import 'main.dart';
 
 // ---------------------------------------------------------------- settings
 
-/// The assistant's settings. The Claude key and address are the same as in
-/// the AI settings; the model and web search are the assistant's own.
+/// The AI service the assistant talks to.
+enum AssistantProvider {
+  claude('Claude', 'Anthropic'),
+  gemini('Gemini', 'Google');
+
+  const AssistantProvider(this.label, this.company);
+  final String label;
+
+  /// Who runs it: where the data goes.
+  final String company;
+}
+
+/// The assistant's settings. The keys (and Claude's address) are the same
+/// as in the AI settings; the service, the models and web search are the
+/// assistant's own.
 class AssistantSettings {
   const AssistantSettings({
-    this.key = '',
+    this.provider = AssistantProvider.claude,
+    this.claudeKey = '',
     this.model = AiConfig.defaultClaudeModel,
     this.baseUrl = AiConfig.defaultClaudeUrl,
     this.webSearch = true,
+    this.geminiKey = '',
+    this.geminiModel = '',
   });
 
-  final String key;
+  final AssistantProvider provider;
+  final String claudeKey;
+
+  /// The Claude model.
   final String model;
   final String baseUrl;
 
   /// Claude may search the web (current prices, rates and news).
   final bool webSearch;
+  final String geminiKey;
 
+  /// The Gemini model; empty: the best one the key can use.
+  final String geminiModel;
+
+  /// The key of service [p] (the chosen one without it).
+  String keyFor([AssistantProvider? p]) => (p ?? provider) == AssistantProvider.claude ? claudeKey : geminiKey;
+
+  static const _providerKey = 'assistant_provider';
   static const _modelKey = 'assistant_model';
   static const _webSearchKey = 'assistant_web_search';
+  static const _geminiModelKey = 'assistant_gemini_model';
 
   static Future<AssistantSettings> load() async {
     final ai = await Store.loadAiConfig();
     final sp = await SharedPreferences.getInstance();
     final model = sp.getString(_modelKey)?.trim() ?? '';
+    final chosen = AssistantProvider.values.where((p) => p.name == sp.getString(_providerKey)).firstOrNull;
     return AssistantSettings(
-      key: ai.claudeKey,
+      // Not chosen yet: Claude with a key for it, otherwise Gemini (whose
+      // key is free).
+      provider: chosen ?? (ai.claudeKey.isNotEmpty ? AssistantProvider.claude : AssistantProvider.gemini),
+      claudeKey: ai.claudeKey,
       model: model.isEmpty ? AiConfig.defaultClaudeModel : model,
       baseUrl: ai.claudeBaseUrl,
       webSearch: sp.getBool(_webSearchKey) ?? true,
+      geminiKey: ai.geminiKey,
+      geminiModel: sp.getString(_geminiModelKey)?.trim() ?? '',
     );
   }
 
@@ -59,17 +95,19 @@ class AssistantSettings {
     final ai = await Store.loadAiConfig();
     await Store.saveAiConfig(AiConfig(
       provider: ai.provider,
-      geminiKey: ai.geminiKey,
+      geminiKey: geminiKey.replaceAll(RegExp(r'\s'), ''),
       openAiKey: ai.openAiKey,
       openAiBaseUrl: ai.openAiBaseUrl,
       openAiModel: ai.openAiModel,
-      claudeKey: key.replaceAll(RegExp(r'\s'), ''),
+      claudeKey: claudeKey.replaceAll(RegExp(r'\s'), ''),
       claudeModel: ai.claudeModel,
       claudeBaseUrl: baseUrl.trim().isEmpty ? AiConfig.defaultClaudeUrl : baseUrl.trim(),
     ));
     final sp = await SharedPreferences.getInstance();
+    await sp.setString(_providerKey, provider.name);
     await sp.setString(_modelKey, model.trim().isEmpty ? AiConfig.defaultClaudeModel : model.trim());
     await sp.setBool(_webSearchKey, webSearch);
+    await sp.setString(_geminiModelKey, geminiModel.trim());
   }
 }
 
@@ -220,6 +258,7 @@ String _hashOf(String text) => sha1.convert(utf8.encode(text)).toString();
 /// One chat with Claude, as it is saved and sent.
 class AssistantConversation {
   AssistantConversation({
+    this.provider = AssistantProvider.claude,
     required this.profile,
     required this.system,
     required this.tools,
@@ -231,6 +270,23 @@ class AssistantConversation {
   /// Starts a chat: the instructions, the data summary and the tools are
   /// fixed from here on.
   factory AssistantConversation.start(AssistantSettings settings, FinanceData data, String summary) {
+    if (settings.provider == AssistantProvider.gemini) {
+      return AssistantConversation(
+        provider: AssistantProvider.gemini,
+        // Left to the app, the model is settled by the first answer.
+        profile: AssistantProfile(model: settings.geminiModel),
+        system: [
+          {'text': assistantSystemPrompt(currency: data.currency, webSearch: false)},
+          {'text': summary},
+        ],
+        tools: [
+          {'functionDeclarations': geminiFunctionDeclarations()},
+        ],
+        messages: [],
+        summaryHash: _hashOf(summary),
+        started: DateTime.now(),
+      );
+    }
     final profile = AssistantProfile.forModel(settings.model, webSearch: settings.webSearch, official: isOfficialClaudeUrl(settings.baseUrl));
     return AssistantConversation(
       profile: profile,
@@ -251,6 +307,8 @@ class AssistantConversation {
 
   static const formatVersion = 1;
 
+  /// The service the chat is with (for good).
+  final AssistantProvider provider;
   AssistantProfile profile;
   List<Map<String, dynamic>> system;
   List<Map<String, dynamic>> tools;
@@ -288,8 +346,16 @@ class AssistantConversation {
         if (profile.fallbacks) 'fallbacks': 'default',
       };
 
+  /// The request for Gemini's next answer after [history].
+  Map<String, dynamic> geminiRequest(List<Map<String, dynamic>> history) => {
+        'systemInstruction': {'parts': system},
+        'contents': history,
+        'tools': tools,
+      };
+
   Map<String, dynamic> toJson() => {
         'v': formatVersion,
+        'provider': provider.name,
         'profile': profile.toJson(),
         'system': system,
         'tools': tools,
@@ -302,6 +368,7 @@ class AssistantConversation {
     if (j['v'] != formatVersion) throw const FormatException('another format');
     List<Map<String, dynamic>> maps(Object? v) => [for (final e in v as List) Map<String, dynamic>.from(e as Map)];
     return AssistantConversation(
+      provider: AssistantProvider.values.where((p) => p.name == j['provider']).firstOrNull ?? AssistantProvider.claude,
       profile: AssistantProfile.fromJson(Map<String, dynamic>.from(j['profile'] as Map)),
       system: maps(j['system']),
       tools: maps(j['tools']),
@@ -571,6 +638,227 @@ List<Map<String, dynamic>> contentToEcho(List<Map<String, dynamic>> content) {
   ];
 }
 
+// ---------------------------------------------------------------- Gemini
+
+const geminiApiBase = 'https://generativelanguage.googleapis.com/v1beta';
+
+/// The assistant's tools as Gemini takes them: its schema dialect (upper
+/// case types, enums marked as such) and no parameters at all for a tool
+/// without any.
+List<Map<String, dynamic>> geminiFunctionDeclarations() => [
+      for (final t in assistantToolDefinitions())
+        {
+          'name': t['name'],
+          'description': t['description'],
+          if (((t['input_schema'] as Map)['properties'] as Map).isNotEmpty) 'parameters': _geminiSchema(t['input_schema'] as Map),
+        },
+    ];
+
+Map<String, dynamic> _geminiSchema(Map schema) => {
+      'type': '${schema['type']}'.toUpperCase(),
+      if (schema['description'] != null) 'description': schema['description'],
+      if (schema['enum'] != null) ...{'format': 'enum', 'enum': schema['enum']},
+      if (schema['properties'] is Map)
+        'properties': {for (final e in (schema['properties'] as Map).entries) '${e.key}': _geminiSchema(e.value as Map)},
+      if (schema['required'] is List) 'required': schema['required'],
+    };
+
+/// The Gemini models for the chat, best first: Flash before Flash-Lite (a
+/// chat needs reasoning more than a big quota), no Gemma (no tools).
+Future<List<String>> geminiChatModels(String key) async {
+  final all = (await geminiModelsFor(key)).where((m) => m.startsWith('gemini-')).toList();
+  final ordered = [...all.where((m) => !m.contains('lite')), ...all.where((m) => m.contains('lite'))];
+  return ordered.isEmpty ? const ['gemini-flash-latest'] : ordered;
+}
+
+/// Gemini answered with an error status (or an error in the stream).
+class GeminiHttpError implements Exception {
+  GeminiHttpError(this.status, this.body);
+  final int status;
+  final String body;
+
+  String get message {
+    try {
+      return '${((jsonDecode(body) as Map)['error'] as Map)['message']}';
+    } catch (_) {
+      return body;
+    }
+  }
+
+  @override
+  String toString() => 'HTTP $status: $body';
+}
+
+/// A Gemini answer that stopped before it was complete (or came empty).
+class GeminiStreamCut implements Exception {
+  GeminiStreamCut(this.what);
+  final String what;
+  @override
+  String toString() => 'The answer was $what.';
+}
+
+/// Puts a streamed Gemini answer back together. Its parts are kept as they
+/// came (not joined): they carry the thought signatures Gemini needs back.
+class GeminiStreamAccumulator {
+  GeminiStreamAccumulator({this.onText, this.onCall});
+
+  final void Function(String text)? onText;
+  final void Function(Map<String, dynamic> call)? onCall;
+  final parts = <Map<String, dynamic>>[];
+  String? finishReason;
+
+  /// Why the question itself was refused, if it was.
+  String? blockReason;
+
+  void add(String data) {
+    final Object? decoded;
+    try {
+      decoded = jsonDecode(data);
+    } catch (_) {
+      return;
+    }
+    if (decoded is! Map) return;
+    final error = decoded['error'];
+    if (error is Map) throw GeminiHttpError((error['code'] as num?)?.toInt() ?? 500, jsonEncode({'error': error}));
+    final feedback = decoded['promptFeedback'];
+    if (feedback is Map && feedback['blockReason'] != null) blockReason = '${feedback['blockReason']}';
+    final candidates = decoded['candidates'];
+    if (candidates is! List || candidates.isEmpty || candidates.first is! Map) return;
+    final candidate = candidates.first as Map;
+    final content = candidate['content'];
+    if (content is Map) {
+      for (final p in content['parts'] as List? ?? const []) {
+        if (p is! Map) continue;
+        final part = Map<String, dynamic>.from(p);
+        parts.add(part);
+        final text = part['text'];
+        if (text is String && text.isNotEmpty && part['thought'] != true) onText?.call(text);
+        if (part['functionCall'] is Map) onCall?.call(Map<String, dynamic>.from(part['functionCall'] as Map));
+      }
+    }
+    if (candidate['finishReason'] != null) finishReason = '${candidate['finishReason']}';
+  }
+
+  bool get done => finishReason != null || blockReason != null;
+
+  /// The answer's text (without the model's thoughts).
+  String get text => parts.where((p) => p['text'] is String && p['thought'] != true).map((p) => p['text'] as String).join();
+
+  /// The tool calls it asks for.
+  List<Map<String, dynamic>> get calls => [
+        for (final p in parts)
+          if (p['functionCall'] is Map) Map<String, dynamic>.from(p['functionCall'] as Map),
+      ];
+}
+
+/// Sends one streamed request to Gemini [model]; returns the finished answer.
+Future<GeminiStreamAccumulator> streamGeminiMessage(
+  http.Client client,
+  String key,
+  String model,
+  Map<String, dynamic> body, {
+  void Function(String text)? onText,
+  void Function(Map<String, dynamic> call)? onCall,
+}) async {
+  final request = http.Request('POST', Uri.parse('$geminiApiBase/models/$model:streamGenerateContent?alt=sse'))
+    // The key in the x-goog-api-key header, as Google documents.
+    ..headers.addAll({'content-type': 'application/json', 'x-goog-api-key': key})
+    ..body = jsonEncode(body);
+  final response = await client.send(request).timeout(const Duration(seconds: 90));
+  if (response.statusCode != 200) {
+    final raw = await response.stream.bytesToString().timeout(const Duration(seconds: 30), onTimeout: () => '');
+    throw GeminiHttpError(response.statusCode, raw);
+  }
+  final acc = GeminiStreamAccumulator(onText: onText, onCall: onCall);
+  await for (final e in parseSse(response.stream.timeout(const Duration(seconds: 300)))) {
+    acc.add(e.data);
+  }
+  if (!acc.done) throw GeminiStreamCut('cut off');
+  return acc;
+}
+
+/// Asks Gemini one tiny question; returns the model that answered, or
+/// throws an [AssistantException] saying why none did.
+Future<String> testGeminiConnection(String key, String model) async {
+  final client = assistantHttpClient();
+  var tried = model;
+  try {
+    final models = model.isNotEmpty ? [model] : await geminiChatModels(key);
+    Object? failure;
+    for (final m in models) {
+      tried = m;
+      try {
+        await streamGeminiMessage(client, key, m, {
+          'contents': [
+            {
+              'role': 'user',
+              'parts': [
+                {'text': 'Reply with the single word OK.'},
+              ],
+            },
+          ],
+        });
+        return m;
+      } on GeminiHttpError catch (e) {
+        failure = e;
+        // Gone, or out of today's quota: the next model may still answer.
+        if (e.status == 404 || (e.status == 429 && parseGeminiQuota(e.body).daily)) continue;
+        rethrow;
+      }
+    }
+    throw failure ?? GeminiStreamCut('empty');
+  } catch (e) {
+    throw geminiAssistantError(e, tried);
+  } finally {
+    client.close();
+  }
+}
+
+/// What went wrong with Gemini, in plain words.
+AssistantException geminiAssistantError(Object e, String model) {
+  if (e is AssistantException) return e;
+  final detail = '$e';
+  if (e is GeminiHttpError) {
+    final b = e.body;
+    if (e.status == 401 || b.contains('API_KEY_INVALID') || b.contains('API key not valid')) {
+      return AssistantException(loc('کلید API جمنای نامعتبر است. آن را در تنظیمات بررسی کنید.'), detail);
+    }
+    if (b.contains('location is not supported')) {
+      return AssistantException(loc('Gemini از کشوری که اینترنت شما از آن وصل است در دسترس نیست. با ابزار تغییر IP دوباره امتحان کنید.'), detail);
+    }
+    if (e.status == 403) return AssistantException(loc('کلید API جمنای اجازه‌ی دسترسی ندارد (HTTP 403). آن را در تنظیمات بررسی کنید.'), detail);
+    if (e.status == 404) return AssistantException(locf('مدل «{0}» پیدا نشد. نام مدل را در تنظیمات دستیار بررسی کنید.', [model]), detail);
+    if (e.status == 429) {
+      return parseGeminiQuota(b).daily
+          ? AssistantException(loc('سهمیه‌ی رایگان روزانه‌ی Gemini برای امروز تمام شده. فردا دوباره امتحان کنید.'), detail)
+          : AssistantException(
+              loc('تعداد درخواست‌ها به Gemini در یک دقیقه از حد مجاز رایگان گذشت. حدود یک دقیقه صبر کنید و دوباره امتحان کنید (سهمیه‌ی روزانه تمام نشده).'),
+              detail,
+            );
+    }
+    if (e.status >= 500) return AssistantException(locf('سرورهای {0} الان شلوغ‌اند. چند لحظه بعد دوباره امتحان کنید.', ['Gemini']), detail);
+    if (RegExp('token count|too long|exceeds', caseSensitive: false).hasMatch(e.message)) {
+      return AssistantException(loc('این گفتگو خیلی طولانی شده است. گفتگوی تازه‌ای شروع کنید.'), detail);
+    }
+    return AssistantException(locf('{0} درخواست را نپذیرفت: {1}', ['Gemini', e.message]), detail);
+  }
+  if (e is GeminiStreamCut) return AssistantException(locf('پاسخ {0} نیمه‌کاره ماند. دوباره امتحان کنید.', ['Gemini']), detail);
+  return _connectionError(e, 'Gemini');
+}
+
+/// A failure on the way (no answer, no connection), in plain words.
+AssistantException _connectionError(Object e, String service) {
+  final detail = '$e';
+  if (e is TimeoutException) return AssistantException(locf('پاسخ {0} خیلی طول کشید. دوباره امتحان کنید.', [service]), detail);
+  if (e is SocketException || e is http.ClientException || e is HandshakeException) {
+    return AssistantException(
+      locf('اتصال به {0} برقرار نشد. اینترنت (و اگر لازم است، ابزار تغییر IP) را بررسی کنید و دوباره امتحان کنید.', [service]),
+      detail,
+    );
+  }
+  return AssistantException(loc('خطایی پیش آمد. دوباره امتحان کنید.'), detail);
+}
+
 /// Makes the HTTP client for the assistant's requests (tests replace it).
 http.Client Function() assistantHttpClient = http.Client.new;
 
@@ -597,7 +885,8 @@ String? assistantStepLabel(String tool, [Map<String, dynamic>? input]) => switch
     };
 
 /// The chat as it is shown: questions and answers (tool results, notes of
-/// the app and Claude's own thinking left out).
+/// the app and the model's own thinking left out). Claude's messages have
+/// content blocks, Gemini's have parts.
 List<AssistantChatItem> assistantChatItems(List<Map<String, dynamic>> messages) {
   final items = <AssistantChatItem>[];
   final answer = <String>[];
@@ -613,13 +902,14 @@ List<AssistantChatItem> assistantChatItems(List<Map<String, dynamic>> messages) 
     sources.clear();
   }
 
+  bool isText(Map b) => b['type'] == 'text' || (b['type'] == null && b['text'] is String && b['thought'] != true);
   for (final m in messages) {
-    final content = m['content'];
+    final content = m['content'] ?? m['parts'];
     final blocks = content is List ? content.whereType<Map>().toList() : <Map>[];
     if (m['role'] == 'user') {
       final text = content is String
           ? content
-          : blocks.where((b) => b['type'] == 'text' && !'${b['text']}'.startsWith(_appNoteStart)).map((b) => '${b['text']}').join('\n');
+          : blocks.where((b) => isText(b) && !'${b['text']}'.startsWith(_appNoteStart)).map((b) => '${b['text']}').join('\n');
       if (text.trim().isEmpty) continue; // tool results
       flush();
       items.add((fromUser: true, text: text.trim(), steps: const [], sources: const []));
@@ -627,6 +917,16 @@ List<AssistantChatItem> assistantChatItems(List<Map<String, dynamic>> messages) 
     }
     final parts = StringBuffer();
     for (final b in blocks) {
+      final call = b['functionCall'];
+      if (call is Map) {
+        final label = assistantStepLabel('${call['name']}', call['args'] is Map ? Map<String, dynamic>.from(call['args'] as Map) : null);
+        if (label != null && !steps.contains(label)) steps.add(label);
+        continue;
+      }
+      if (b['type'] == null) {
+        if (isText(b)) parts.write(b['text']);
+        continue;
+      }
       switch (b['type']) {
         case 'text':
           parts.write(b['text'] ?? '');
@@ -669,6 +969,9 @@ class AssistantChat extends ChangeNotifier {
 
   /// The last answer was cut off at the length limit.
   bool cutOff = false;
+
+  /// What the answer is waiting for (Gemini's per-minute quota).
+  String? waiting;
 
   http.Client? _client;
   bool _stopping = false;
@@ -725,42 +1028,57 @@ class AssistantChat extends ChangeNotifier {
     live = '';
     steps.clear();
     error = null;
+    waiting = null;
     stopped = false;
     cutOff = false;
     _stopping = false;
     _changed();
     final client = _client = assistantHttpClient();
     var settings = const AssistantSettings();
+    var provider = AssistantProvider.claude;
     try {
       settings = await AssistantSettings.load();
-      if (settings.key.isEmpty) throw AssistantException(loc('کلید API سرویس Claude وارد نشده است.'));
-      final url = Uri.tryParse(claudeMessagesUrlOf(settings.baseUrl));
-      if (url == null || !url.hasScheme || url.host.isEmpty) throw AssistantException(loc('آدرس سرویس هوش مصنوعی در تنظیمات درست نیست.'), settings.baseUrl);
       final data = await FinanceData.load();
       final summary = financialSummary(data);
       final current = conversation;
+      // A chat stays with the service it started with.
       final chat = current == null || current.messages.isEmpty ? AssistantConversation.start(settings, data, summary) : current;
-      // The data or the day changed since the summary Claude has: say so,
-      // instead of changing what was sent before.
+      provider = chat.provider;
+      final key = settings.keyFor(provider);
+      if (key.isEmpty) throw AssistantException(locf('کلید API سرویس {0} وارد نشده است.', [provider.label]));
+      // The data or the day changed since the summary the model has: say
+      // so, instead of changing what was sent before.
       final summaryHash = _hashOf(summary);
       final note = chat.messages.isNotEmpty && chat.summaryHash != summaryHash;
+      final noteText = '$_appNoteStart The data in the app or the date has changed since the summary at the start of this chat '
+          '(today is ${assistantDay(data.today)}). Call get_financial_overview for the current figures before relying '
+          'on the summary.</app_note>';
       final history = [
         ...chat.messages,
-        {
-          'role': 'user',
-          'content': [
-            if (note)
-              {
-                'type': 'text',
-                'text': '$_appNoteStart The data in the app or the date has changed since the summary at the start of this chat '
-                    '(today is ${assistantDay(data.today)}). Call get_financial_overview for the current figures before relying '
-                    'on the summary.</app_note>',
-              },
-            {'type': 'text', 'text': asked},
-          ],
-        },
+        if (provider == AssistantProvider.gemini)
+          {
+            'role': 'user',
+            'parts': [
+              if (note) {'text': noteText},
+              {'text': asked},
+            ],
+          }
+        else
+          {
+            'role': 'user',
+            'content': [
+              if (note) {'type': 'text', 'text': noteText},
+              {'type': 'text', 'text': asked},
+            ],
+          },
       ];
-      cutOff = await _answer(client, settings, url, chat, history, data);
+      if (provider == AssistantProvider.gemini) {
+        cutOff = await _answerGemini(client, key, chat, history, data);
+      } else {
+        final url = Uri.tryParse(claudeMessagesUrlOf(settings.baseUrl));
+        if (url == null || !url.hasScheme || url.host.isEmpty) throw AssistantException(loc('آدرس سرویس هوش مصنوعی در تنظیمات درست نیست.'), settings.baseUrl);
+        cutOff = await _answer(client, settings, url, chat, history, data);
+      }
       chat.messages = history;
       chat.summaryHash = summaryHash;
       conversation = chat;
@@ -772,11 +1090,16 @@ class AssistantChat extends ChangeNotifier {
       if (_stopping) {
         stopped = true;
       } else {
-        error = e is AssistantException ? e : _friendly(e, settings);
+        error = e is AssistantException
+            ? e
+            : provider == AssistantProvider.gemini
+                ? geminiAssistantError(e, _geminiModel)
+                : _friendly(e, settings);
       }
     } finally {
       client.close();
       _client = null;
+      waiting = null;
       busy = false;
       _changed(now: true);
     }
@@ -798,12 +1121,12 @@ class AssistantChat extends ChangeNotifier {
       final content = contentToEcho(message.content);
       switch (message.stopReason) {
         case 'refusal':
-          throw AssistantException(loc('Claude به این پرسش پاسخ نداد. آن را طور دیگری بپرسید.'), jsonEncode(message.message));
+          throw AssistantException(locf('{0} به این پرسش پاسخ نداد. آن را طور دیگری بپرسید.', ['Claude']), jsonEncode(message.message));
         case 'model_context_window_exceeded':
           throw AssistantException(loc('این گفتگو خیلی طولانی شده است. گفتگوی تازه‌ای شروع کنید.'));
         case 'pause_turn':
           history.add({'role': 'assistant', 'content': content});
-          if (++continuations > 5) throw AssistantException(loc('Claude نتوانست پاسخ را کامل کند. دوباره بپرسید یا پرسش را ساده‌تر کنید.'));
+          if (++continuations > 5) throw AssistantException(locf('{0} نتوانست پاسخ را کامل کند. دوباره بپرسید یا پرسش را ساده‌تر کنید.', ['Claude']));
           continue;
         case 'tool_use':
           history.add({'role': 'assistant', 'content': content});
@@ -830,13 +1153,13 @@ class AssistantChat extends ChangeNotifier {
             }
             results.add({'type': 'tool_result', 'tool_use_id': id, 'content': out, if (failed) 'is_error': true});
           }
-          if (results.isEmpty) throw AssistantException(loc('پاسخ Claude قابل خواندن نبود.'), jsonEncode(message.message));
+          if (results.isEmpty) throw AssistantException(locf('پاسخ {0} قابل خواندن نبود. دوباره امتحان کنید.', ['Claude']), jsonEncode(message.message));
           history.add({'role': 'user', 'content': results});
           continue;
         case 'max_tokens':
           // A tool call cut off in the middle can't be run.
           if (content.any((b) => b['type'] == 'tool_use')) {
-            throw AssistantException(loc('پاسخ Claude از حد طول گذشت. پرسش را کوتاه‌تر کنید.'));
+            throw AssistantException(locf('پاسخ {0} از حد طول گذشت. پرسش را کوتاه‌تر کنید.', ['Claude']));
           }
           history.add({'role': 'assistant', 'content': content});
           return true;
@@ -845,7 +1168,7 @@ class AssistantChat extends ChangeNotifier {
           return false;
       }
     }
-    throw AssistantException(loc('Claude نتوانست پاسخ را کامل کند. دوباره بپرسید یا پرسش را ساده‌تر کنید.'));
+    throw AssistantException(locf('{0} نتوانست پاسخ را کامل کند. دوباره بپرسید یا پرسش را ساده‌تر کنید.', ['Claude']));
   }
 
   /// One request, tried again after a pause when Claude is busy or the
@@ -868,7 +1191,7 @@ class AssistantChat extends ChangeNotifier {
         return await streamClaudeMessage(
           client,
           url,
-          chat.profile.headers(settings.key),
+          chat.profile.headers(settings.claudeKey),
           chat.request(history),
           onText: (t) {
             if (firstText && live.isNotEmpty && !live.endsWith('\n\n')) live += '\n\n';
@@ -945,19 +1268,168 @@ class AssistantChat extends ChangeNotifier {
       }
       if (e.status == 413 || m.contains('too long')) return AssistantException(loc('این گفتگو خیلی طولانی شده است. گفتگوی تازه‌ای شروع کنید.'), detail);
       if (e.status == 429) return AssistantException(loc('تعداد درخواست‌ها از حد مجاز گذشت. کمی بعد دوباره امتحان کنید.'), detail);
-      if (e.status >= 500) return AssistantException(loc('سرورهای Claude الان شلوغ‌اند. چند لحظه بعد دوباره امتحان کنید.'), detail);
-      return AssistantException(locf('Claude درخواست را نپذیرفت: {0}', [e.message]), detail);
+      if (e.status >= 500) return AssistantException(locf('سرورهای {0} الان شلوغ‌اند. چند لحظه بعد دوباره امتحان کنید.', ['Claude']), detail);
+      return AssistantException(locf('{0} درخواست را نپذیرفت: {1}', ['Claude', e.message]), detail);
     }
     if (e is ClaudeStreamError) {
       return e.type == 'overloaded_error'
-          ? AssistantException(loc('سرورهای Claude الان شلوغ‌اند. چند لحظه بعد دوباره امتحان کنید.'), detail)
-          : AssistantException(loc('پاسخ Claude نیمه‌کاره ماند. دوباره امتحان کنید.'), detail);
+          ? AssistantException(locf('سرورهای {0} الان شلوغ‌اند. چند لحظه بعد دوباره امتحان کنید.', ['Claude']), detail)
+          : AssistantException(locf('پاسخ {0} نیمه‌کاره ماند. دوباره امتحان کنید.', ['Claude']), detail);
     }
-    if (e is TimeoutException) return AssistantException(loc('پاسخ Claude خیلی طول کشید. دوباره امتحان کنید.'), detail);
-    if (e is SocketException || e is http.ClientException || e is HandshakeException) {
-      return AssistantException(loc('اتصال به Claude برقرار نشد. اینترنت (و اگر لازم است، ابزار تغییر IP) را بررسی کنید و دوباره امتحان کنید.'), detail);
+    return _connectionError(e, 'Claude');
+  }
+
+  // ---- Gemini
+
+  /// The Gemini model of the request being sent (for error messages).
+  String _geminiModel = '';
+
+  static const _geminiRefusals = {'SAFETY', 'RECITATION', 'BLOCKLIST', 'PROHIBITED_CONTENT', 'SPII', 'IMAGE_SAFETY'};
+
+  /// Gets Gemini's answer to the end of [history], running the tools it
+  /// asks for; adds the answer to [history]. True if it was cut off.
+  Future<bool> _answerGemini(
+    http.Client client,
+    String key,
+    AssistantConversation chat,
+    List<Map<String, dynamic>> history,
+    FinanceData data,
+  ) async {
+    // The chat's model; on its first question (left to the app) the first
+    // model that answers.
+    final models = chat.profile.model.isNotEmpty ? [chat.profile.model] : await geminiChatModels(key);
+    for (var round = 0; round < 14; round++) {
+      final reply = await _streamGemini(client, key, chat, history, models);
+      if (reply.blockReason != null || _geminiRefusals.contains(reply.finishReason)) {
+        throw AssistantException(
+          locf('{0} به این پرسش پاسخ نداد. آن را طور دیگری بپرسید.', ['Gemini']),
+          'blockReason: ${reply.blockReason}, finishReason: ${reply.finishReason}',
+        );
+      }
+      if (reply.finishReason == 'MALFORMED_FUNCTION_CALL') {
+        throw AssistantException(locf('پاسخ {0} قابل خواندن نبود. دوباره امتحان کنید.', ['Gemini']), 'finishReason: MALFORMED_FUNCTION_CALL');
+      }
+      final calls = reply.calls;
+      // A tool call cut off in the middle can't be run.
+      if (reply.finishReason == 'MAX_TOKENS' && calls.isNotEmpty) {
+        throw AssistantException(locf('پاسخ {0} از حد طول گذشت. پرسش را کوتاه‌تر کنید.', ['Gemini']));
+      }
+      // As it came: the parts carry the thought signatures Gemini needs
+      // back with the next request.
+      history.add({'role': 'model', 'parts': reply.parts});
+      if (calls.isEmpty) return reply.finishReason == 'MAX_TOKENS';
+      history.add({
+        'role': 'user',
+        'parts': [
+          for (final call in calls)
+            {
+              'functionResponse': {
+                if (call['id'] != null) 'id': call['id'],
+                'name': call['name'],
+                'response': _geminiToolResult('${call['name']}', call['args'], data),
+              },
+            },
+        ],
+      });
     }
-    return AssistantException(loc('خطایی پیش آمد. دوباره امتحان کنید.'), detail);
+    throw AssistantException(locf('{0} نتوانست پاسخ را کامل کند. دوباره بپرسید یا پرسش را ساده‌تر کنید.', ['Gemini']));
+  }
+
+  /// A tool's answer for Gemini: {result: ...}, or {error: ...} for a call
+  /// it got wrong.
+  static Map<String, dynamic> _geminiToolResult(String name, Object? args, FinanceData data) {
+    try {
+      return {'result': runAssistantTool(name, args is Map ? Map<String, dynamic>.from(args) : <String, dynamic>{}, data)};
+    } on AssistantToolError catch (e) {
+      return {'error': e.message};
+    } catch (e) {
+      return {'error': 'The tool failed: $e'};
+    }
+  }
+
+  /// One request to Gemini, tried again when it's busy, over its
+  /// per-minute quota, empty or cut off. On a chat's first answer a model
+  /// that's gone or out of today's quota makes way for the next one; after
+  /// that the chat stays with its model (its thought signatures are that
+  /// model's).
+  Future<GeminiStreamAccumulator> _streamGemini(
+    http.Client client,
+    String key,
+    AssistantConversation chat,
+    List<Map<String, dynamic>> history,
+    List<String> models,
+  ) async {
+    final textBefore = live;
+    final stepsBefore = steps.length;
+    var attempt = 0;
+    var next = 0;
+    while (true) {
+      final model = chat.profile.model.isNotEmpty ? chat.profile.model : models[next];
+      _geminiModel = model;
+      var firstText = true;
+      try {
+        final reply = await streamGeminiMessage(
+          client,
+          key,
+          model,
+          chat.geminiRequest(history),
+          onText: (t) {
+            if (firstText && live.isNotEmpty && !live.endsWith('\n\n')) live += '\n\n';
+            firstText = false;
+            live += t;
+            _changed();
+          },
+          onCall: (call) {
+            final label = assistantStepLabel('${call['name']}');
+            if (label != null) {
+              steps.add(label);
+              _changed();
+            }
+          },
+        );
+        // An answer with nothing in it happens now and then: asked again.
+        if (reply.blockReason == null && reply.calls.isEmpty && reply.text.trim().isEmpty && reply.finishReason == 'STOP') {
+          throw GeminiStreamCut('empty');
+        }
+        if (chat.profile.model.isEmpty) chat.profile = AssistantProfile(model: model);
+        return reply;
+      } catch (e) {
+        if (_stopping) rethrow;
+        // Whatever this attempt showed goes; the next one writes it again.
+        live = textBefore;
+        steps.removeRange(stepsBefore, steps.length);
+        final firstAnswer = chat.profile.model.isEmpty;
+        if (e is GeminiHttpError &&
+            firstAnswer &&
+            next + 1 < models.length &&
+            (e.status == 404 || (e.status == 429 && parseGeminiQuota(e.body).daily))) {
+          next++;
+          continue;
+        }
+        Duration? pause;
+        if (e is GeminiHttpError && e.status == 429) {
+          final quota = parseGeminiQuota(e.body);
+          final wait = quota.retryAfter ?? const Duration(seconds: 20);
+          if (!quota.daily && attempt < 2 && wait <= const Duration(seconds: 60)) {
+            pause = wait;
+            waiting = loc('سهمیه‌ی دقیقه‌ای Gemini پر شده؛ کمی صبر می‌کنم و دوباره می‌پرسم…');
+          }
+        } else if ((e is GeminiHttpError && e.status >= 500) ||
+            e is GeminiStreamCut ||
+            e is TimeoutException ||
+            e is SocketException ||
+            e is http.ClientException ||
+            e is HandshakeException) {
+          if (attempt < assistantRetryPauses.length) pause = assistantRetryPauses[attempt];
+        }
+        if (pause == null) rethrow;
+        attempt++;
+        _changed(now: true);
+        await Future.delayed(pause);
+        waiting = null;
+        if (_stopping) throw AssistantException(loc('متوقف شد.'));
+      }
+    }
   }
 
   void _changed({bool now = false}) {
@@ -1006,7 +1478,13 @@ class _FinanceAssistantScreenState extends State<FinanceAssistantScreen> {
   final input = TextEditingController();
   final scroll = ScrollController();
   final focus = FocusNode();
-  bool? hasKey;
+  AssistantSettings? settings;
+
+  /// The service of the chat (or of the next one).
+  AssistantProvider get provider => chat.conversation?.provider ?? settings?.provider ?? AssistantProvider.claude;
+
+  /// Whether there is a key for it (null until the settings are read).
+  bool? get hasKey => settings?.keyFor(provider).isNotEmpty;
 
   @override
   void initState() {
@@ -1028,7 +1506,7 @@ class _FinanceAssistantScreenState extends State<FinanceAssistantScreen> {
 
   Future<void> _checkKey() async {
     final s = await AssistantSettings.load();
-    if (mounted) setState(() => hasKey = s.key.isNotEmpty);
+    if (mounted) setState(() => settings = s);
   }
 
   void _onChange() {
@@ -1135,14 +1613,14 @@ class _FinanceAssistantScreenState extends State<FinanceAssistantScreen> {
             IconChip(icon: Icons.auto_awesome, color: scheme.primary, size: 48),
             const SizedBox(width: 14),
             Expanded(
-              child: Text(loc('از Claude درباره‌ی پول‌تان بپرسید'),
+              child: Text(locf('از {0} درباره‌ی پول‌تان بپرسید', [provider.label]),
                   style: Theme.of(context).textTheme.titleLarge?.copyWith(fontWeight: FontWeight.w700)),
             ),
           ],
         ),
         const SizedBox(height: 14),
         Text(
-          loc('Claude خلاصه‌ای از اطلاعات مالی شما را می‌بیند و برای جزئیات، تراکنش‌ها را در همین دستگاه جستجو می‌کند؛ بعد تحلیل و پیشنهاد می‌دهد: هزینه‌ها، پس‌انداز، اقساط و سرمایه‌گذاری.'),
+          locf('{0} خلاصه‌ای از اطلاعات مالی شما را می‌بیند و برای جزئیات، تراکنش‌ها را در همین دستگاه جستجو می‌کند؛ بعد تحلیل و پیشنهاد می‌دهد: هزینه‌ها، پس‌انداز، اقساط و سرمایه‌گذاری.', [provider.label]),
           style: const TextStyle(height: 1.7),
         ),
         const SizedBox(height: 18),
@@ -1153,12 +1631,28 @@ class _FinanceAssistantScreenState extends State<FinanceAssistantScreen> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(loc('برای شروع، کلید API سرویس Claude را وارد کنید.'), style: const TextStyle(fontWeight: FontWeight.w600)),
+                  Text(locf('برای شروع، کلید API سرویس {0} را وارد کنید.', [provider.label]), style: const TextStyle(fontWeight: FontWeight.w600)),
                   const SizedBox(height: 6),
-                  Text(loc('کلید را از console.anthropic.com بگیرید (سرویس پولی است؛ هر پرسش معمولاً چند سنت هزینه دارد).'),
-                      style: TextStyle(fontSize: 13, color: scheme.onSurfaceVariant, height: 1.6)),
+                  Text(
+                    provider == AssistantProvider.gemini
+                        ? loc('کلید Gemini رایگان است (با سهمیه‌ی روزانه) و از aistudio.google.com گرفته می‌شود.')
+                        : loc('کلید را از console.anthropic.com بگیرید (سرویس پولی است؛ هر پرسش معمولاً چند سنت هزینه دارد).'),
+                    style: TextStyle(fontSize: 13, color: scheme.onSurfaceVariant, height: 1.6),
+                  ),
                   const SizedBox(height: 12),
-                  FilledButton.icon(icon: const Icon(Icons.key), label: Text(loc('وارد کردن کلید')), onPressed: _settings),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      FilledButton.icon(icon: const Icon(Icons.key), label: Text(loc('وارد کردن کلید')), onPressed: _settings),
+                      if (provider == AssistantProvider.gemini)
+                        TextButton.icon(
+                          icon: const Icon(Icons.help_outline, size: 18),
+                          label: Text(loc('راهنمای گرفتن کلید رایگان Gemini')),
+                          onPressed: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const GeminiKeyGuideScreen())),
+                        ),
+                    ],
+                  ),
                 ],
               ),
             ),
@@ -1188,7 +1682,12 @@ class _FinanceAssistantScreenState extends State<FinanceAssistantScreen> {
               const SizedBox(width: 8),
               Expanded(
                 child: Text(
-                  loc('با هر پرسش، خلاصه‌ای از اطلاعات مالی شما (حساب‌ها، جمع هر ماه، دسته‌ها، اقساط و اهداف) و تراکنش‌هایی که Claude جستجو می‌کند، با کلید API خودتان مستقیم برای Anthropic فرستاده می‌شود. پاسخ‌ها جای مشاور مالی را نمی‌گیرند.'),
+                  [
+                    locf('با هر پرسش، خلاصه‌ای از اطلاعات مالی شما (حساب‌ها، جمع هر ماه، دسته‌ها، اقساط و اهداف) و تراکنش‌هایی که {0} جستجو می‌کند، با کلید API خودتان مستقیم برای {1} فرستاده می‌شود. پاسخ‌ها جای مشاور مالی را نمی‌گیرند.',
+                        [provider.label, provider.company]),
+                    if (provider == AssistantProvider.gemini)
+                      loc('با کلید رایگان Gemini، گوگل ممکن است پرسش‌ها و پاسخ‌ها را برای بهبود محصولاتش به کار ببرد و افرادی آن‌ها را بخوانند.'),
+                  ].join(' '),
                   style: TextStyle(fontSize: 12, height: 1.6, color: scheme.onSurfaceVariant),
                 ),
               ),
@@ -1217,7 +1716,7 @@ class _FinanceAssistantScreenState extends State<FinanceAssistantScreen> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          _answerHeader(context),
+          _answerHeader(context, provider.label),
           if (item.steps.isNotEmpty) _stepsLine(context, item.steps),
           if (item.text.isNotEmpty) AssistantMarkdown(item.text),
           if (item.sources.isNotEmpty)
@@ -1243,7 +1742,7 @@ class _FinanceAssistantScreenState extends State<FinanceAssistantScreen> {
     );
   }
 
-  Widget _answerHeader(BuildContext context) {
+  Widget _answerHeader(BuildContext context, String service) {
     final scheme = Theme.of(context).colorScheme;
     return Padding(
       padding: const EdgeInsets.only(bottom: 6),
@@ -1251,7 +1750,7 @@ class _FinanceAssistantScreenState extends State<FinanceAssistantScreen> {
         children: [
           Icon(Icons.auto_awesome, size: 16, color: scheme.primary),
           const SizedBox(width: 6),
-          Text('Claude', style: TextStyle(fontWeight: FontWeight.w600, color: scheme.primary)),
+          Text(service, style: TextStyle(fontWeight: FontWeight.w600, color: scheme.primary)),
         ],
       ),
     );
@@ -1274,7 +1773,7 @@ class _FinanceAssistantScreenState extends State<FinanceAssistantScreen> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          _answerHeader(context),
+          _answerHeader(context, provider.label),
           for (final s in chat.steps)
             Padding(
               padding: const EdgeInsets.only(bottom: 4),
@@ -1283,6 +1782,17 @@ class _FinanceAssistantScreenState extends State<FinanceAssistantScreen> {
                   Icon(Icons.manage_search, size: 16, color: scheme.onSurfaceVariant),
                   const SizedBox(width: 6),
                   Expanded(child: Text(s, style: TextStyle(fontSize: 12, color: scheme.onSurfaceVariant))),
+                ],
+              ),
+            ),
+          if (chat.waiting != null)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 4),
+              child: Row(
+                children: [
+                  Icon(Icons.hourglass_top, size: 16, color: scheme.onSurfaceVariant),
+                  const SizedBox(width: 6),
+                  Expanded(child: Text(chat.waiting!, style: TextStyle(fontSize: 12, color: scheme.onSurfaceVariant))),
                 ],
               ),
             ),
@@ -1574,18 +2084,26 @@ class AssistantSettingsScreen extends StatefulWidget {
 }
 
 class _AssistantSettingsScreenState extends State<AssistantSettingsScreen> {
-  final keyCtrl = TextEditingController();
+  final claudeKeyCtrl = TextEditingController();
   final modelCtrl = TextEditingController();
   final urlCtrl = TextEditingController();
+  final geminiKeyCtrl = TextEditingController();
+  final geminiModelCtrl = TextEditingController();
+  AssistantProvider provider = AssistantProvider.claude;
   bool webSearch = true;
   bool loading = true;
   bool obscure = true;
   bool testing = false;
 
-  static const _models = [
+  static const _claudeModels = [
     ('claude-opus-5-5', 'Opus 5.5'),
     ('claude-sonnet-5-5', 'Sonnet 5.5'),
     ('claude-haiku-5-5', 'Haiku 5.5'),
+  ];
+
+  static const _geminiModels = [
+    ('gemini-flash-latest', 'Flash'),
+    ('gemini-flash-lite-latest', 'Flash-Lite'),
   ];
 
   @override
@@ -1596,26 +2114,32 @@ class _AssistantSettingsScreenState extends State<AssistantSettingsScreen> {
 
   @override
   void dispose() {
-    keyCtrl.dispose();
-    modelCtrl.dispose();
-    urlCtrl.dispose();
+    for (final c in [claudeKeyCtrl, modelCtrl, urlCtrl, geminiKeyCtrl, geminiModelCtrl]) {
+      c.dispose();
+    }
     super.dispose();
   }
 
   Future<void> _load() async {
     final s = await AssistantSettings.load();
-    keyCtrl.text = s.key;
+    provider = s.provider;
+    claudeKeyCtrl.text = s.claudeKey;
     modelCtrl.text = s.model;
     urlCtrl.text = s.baseUrl;
     webSearch = s.webSearch;
+    geminiKeyCtrl.text = s.geminiKey;
+    geminiModelCtrl.text = s.geminiModel;
     if (mounted) setState(() => loading = false);
   }
 
   AssistantSettings get _settings => AssistantSettings(
-        key: keyCtrl.text.trim(),
+        provider: provider,
+        claudeKey: claudeKeyCtrl.text.trim(),
         model: modelCtrl.text.trim().isEmpty ? AiConfig.defaultClaudeModel : modelCtrl.text.trim(),
         baseUrl: urlCtrl.text.trim().isEmpty ? AiConfig.defaultClaudeUrl : urlCtrl.text.trim(),
         webSearch: webSearch,
+        geminiKey: geminiKeyCtrl.text.trim(),
+        geminiModel: geminiModelCtrl.text.trim(),
       );
 
   Future<void> _save() async {
@@ -1627,7 +2151,7 @@ class _AssistantSettingsScreenState extends State<AssistantSettingsScreen> {
   /// Saves, then sends one tiny request with these settings.
   Future<void> _test() async {
     final s = _settings;
-    if (s.key.isEmpty) {
+    if (s.keyFor().isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(loc('کلید API وارد نشده است.'))));
       return;
     }
@@ -1635,10 +2159,17 @@ class _AssistantSettingsScreenState extends State<AssistantSettingsScreen> {
     setState(() => testing = true);
     String message;
     try {
-      await aiChat(AiConfig(provider: AiProvider.claude, claudeKey: s.key, claudeModel: s.model, claudeBaseUrl: s.baseUrl), 'Reply with the single word OK.');
-      message = locf('اتصال به {0} برقرار است و کلید کار می‌کند.', ['Claude']);
+      if (s.provider == AssistantProvider.gemini) {
+        final model = await testGeminiConnection(s.geminiKey, s.geminiModel);
+        message = locf('اتصال به {0} برقرار است و کلید کار می‌کند.', ['Gemini ($model)']);
+      } else {
+        await aiChat(AiConfig(provider: AiProvider.claude, claudeKey: s.claudeKey, claudeModel: s.model, claudeBaseUrl: s.baseUrl), 'Reply with the single word OK.');
+        message = locf('اتصال به {0} برقرار است و کلید کار می‌کند.', ['Claude']);
+      }
     } on GeminiException catch (e) {
       message = e.friendlyMessage;
+    } on AssistantException catch (e) {
+      message = e.message;
     } catch (e) {
       message = '$e';
     }
@@ -1647,91 +2178,151 @@ class _AssistantSettingsScreenState extends State<AssistantSettingsScreen> {
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message), duration: const Duration(seconds: 6)));
   }
 
+  Widget _note(String text, Color color) => Container(
+        padding: const EdgeInsets.all(12),
+        decoration: BoxDecoration(
+          color: color.withValues(alpha: 0.10),
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(color: color.withValues(alpha: 0.4)),
+        ),
+        child: Text(text, style: const TextStyle(fontSize: 12.5, height: 1.7)),
+      );
+
+  Widget _keyField(TextEditingController ctrl, String label) => TextField(
+        controller: ctrl,
+        obscureText: obscure,
+        textDirection: TextDirection.ltr,
+        decoration: InputDecoration(
+          labelText: label,
+          border: const OutlineInputBorder(),
+          suffixIcon: IconButton(
+            icon: Icon(obscure ? Icons.visibility_off : Icons.visibility),
+            onPressed: () => setState(() => obscure = !obscure),
+          ),
+        ),
+      );
+
+  Widget _modelChips(TextEditingController ctrl, List<(String, String)> models, {String? automatic}) => Wrap(
+        spacing: 8,
+        runSpacing: 4,
+        children: [
+          if (automatic != null)
+            ChoiceChip(label: Text(automatic), selected: ctrl.text.trim().isEmpty, onSelected: (_) => setState(() => ctrl.clear())),
+          for (final (id, name) in models)
+            ChoiceChip(label: Text(name), selected: ctrl.text.trim() == id, onSelected: (_) => setState(() => ctrl.text = id)),
+        ],
+      );
+
+  List<Widget> _claude(ColorScheme scheme) {
+    const gap = SizedBox(height: 14);
+    return [
+      _note(
+        loc('دستیار مالی با Claude، هوش مصنوعی شرکت Anthropic، کار می‌کند و به کلید API خودتان نیاز دارد (سرویس پولی است؛ هر پرسش معمولاً چند سنت هزینه دارد). Claude در ایران مستقیم در دسترس نیست: یا با ابزار تغییر IP وصل شوید، یا آدرس سرویس واسطی را بدهید که همان رابط رسمی Anthropic را ارائه می‌کند.'),
+        Colors.blue,
+      ),
+      gap,
+      _keyField(claudeKeyCtrl, 'Claude API Key'),
+      gap,
+      TextField(
+        controller: modelCtrl,
+        textDirection: TextDirection.ltr,
+        decoration: InputDecoration(labelText: loc('نام مدل'), hintText: AiConfig.defaultClaudeModel, border: const OutlineInputBorder()),
+        onChanged: (_) => setState(() {}),
+      ),
+      const SizedBox(height: 8),
+      _modelChips(modelCtrl, _claudeModels),
+      const SizedBox(height: 4),
+      Text(loc('Opus دقیق‌ترین تحلیل را می‌دهد؛ Sonnet و Haiku سریع‌تر و ارزان‌ترند.'), style: TextStyle(fontSize: 12, color: scheme.onSurfaceVariant)),
+      gap,
+      TextField(
+        controller: urlCtrl,
+        textDirection: TextDirection.ltr,
+        decoration: InputDecoration(labelText: loc('آدرس API (اختیاری)'), hintText: AiConfig.defaultClaudeUrl, border: const OutlineInputBorder()),
+      ),
+      const SizedBox(height: 6),
+      SwitchListTile(
+        contentPadding: EdgeInsets.zero,
+        value: webSearch,
+        onChanged: (v) => setState(() => webSearch = v),
+        title: Text(loc('جستجو در اینترنت')),
+        subtitle: Text(
+          loc('برای قیمت‌ها و نرخ‌های روز (طلا، ارز، سود بانکی، بورس) در اینترنت جستجو می‌کند. هر جستجو حدود یک سنت هزینه دارد.'),
+          style: const TextStyle(fontSize: 12, height: 1.5),
+        ),
+      ),
+      Text(
+        loc('کلید و آدرس با تنظیمات هوش مصنوعی (خواندن رسید با Claude) یکی است و فقط روی همین دستگاه ذخیره می‌شود.'),
+        style: TextStyle(fontSize: 12, color: scheme.onSurfaceVariant),
+      ),
+    ];
+  }
+
+  List<Widget> _gemini(ColorScheme scheme) {
+    const gap = SizedBox(height: 14);
+    return [
+      _note(
+        loc('Gemini، هوش مصنوعی گوگل، کلید رایگان دارد (با سهمیه‌ی روزانه). در ایران مستقیم در دسترس نیست و باید با ابزار تغییر IP وصل شوید. جستجوی اینترنت برای قیمت‌های روز فقط با Claude ممکن است.'),
+        Colors.blue,
+      ),
+      const SizedBox(height: 10),
+      _note(
+        loc('با کلید رایگان، گوگل ممکن است پرسش‌ها و پاسخ‌ها (از جمله اطلاعات مالی‌ای که برای Gemini فرستاده می‌شود) را برای بهبود محصولاتش به کار ببرد و افرادی آن‌ها را بخوانند. اگر این را نمی‌خواهید، برای پروژه‌ی کلید صورت‌حساب (پرداخت) فعال کنید یا از Claude استفاده کنید.'),
+        Colors.amber,
+      ),
+      gap,
+      _keyField(geminiKeyCtrl, 'Gemini API Key'),
+      Align(
+        alignment: AlignmentDirectional.centerStart,
+        child: TextButton.icon(
+          icon: const Icon(Icons.help_outline, size: 18),
+          label: Text(loc('راهنمای گرفتن کلید رایگان Gemini')),
+          onPressed: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const GeminiKeyGuideScreen())),
+        ),
+      ),
+      const SizedBox(height: 6),
+      TextField(
+        controller: geminiModelCtrl,
+        textDirection: TextDirection.ltr,
+        decoration: InputDecoration(labelText: loc('نام مدل'), hintText: loc('خودکار'), border: const OutlineInputBorder()),
+        onChanged: (_) => setState(() {}),
+      ),
+      const SizedBox(height: 8),
+      _modelChips(geminiModelCtrl, _geminiModels, automatic: loc('خودکار')),
+      const SizedBox(height: 4),
+      Text(
+        loc('خودکار: بهترین مدل Flash که کلید شما به آن دسترسی دارد. نام هر مدل Gemini را هم می‌توانید بنویسید؛ مدل‌های Pro دقیق‌ترند ولی سهمیه‌ی رایگان کمتری دارند.'),
+        style: TextStyle(fontSize: 12, color: scheme.onSurfaceVariant, height: 1.5),
+      ),
+      gap,
+      Text(
+        loc('کلید با تنظیمات هوش مصنوعی (خواندن رسید با Gemini) یکی است و فقط روی همین دستگاه ذخیره می‌شود.'),
+        style: TextStyle(fontSize: 12, color: scheme.onSurfaceVariant),
+      ),
+    ];
+  }
+
   @override
   Widget build(BuildContext context) {
     if (loading) return const Scaffold(body: Center(child: CircularProgressIndicator()));
     final scheme = Theme.of(context).colorScheme;
-    const gap = SizedBox(height: 14);
     return Scaffold(
       appBar: AppBar(title: Text(loc('تنظیمات دستیار'))),
       body: ListView(
         padding: const EdgeInsets.all(16),
         children: [
-          Container(
-            padding: const EdgeInsets.all(12),
-            decoration: BoxDecoration(
-              color: Colors.blue.withValues(alpha: 0.10),
-              borderRadius: BorderRadius.circular(10),
-              border: Border.all(color: Colors.blue.withValues(alpha: 0.4)),
-            ),
-            child: Text(
-              loc('دستیار مالی با Claude، هوش مصنوعی شرکت Anthropic، کار می‌کند و به کلید API خودتان نیاز دارد (سرویس پولی است؛ هر پرسش معمولاً چند سنت هزینه دارد). Claude در ایران مستقیم در دسترس نیست: یا با ابزار تغییر IP وصل شوید، یا آدرس سرویس واسطی را بدهید که همان رابط رسمی Anthropic را ارائه می‌کند.'),
-              style: const TextStyle(fontSize: 12.5, height: 1.7),
-            ),
-          ),
-          gap,
-          TextField(
-            controller: keyCtrl,
-            obscureText: obscure,
-            textDirection: TextDirection.ltr,
-            decoration: InputDecoration(
-              labelText: 'Claude API Key',
-              border: const OutlineInputBorder(),
-              suffixIcon: IconButton(
-                icon: Icon(obscure ? Icons.visibility_off : Icons.visibility),
-                onPressed: () => setState(() => obscure = !obscure),
-              ),
-            ),
-          ),
-          gap,
-          TextField(
-            controller: modelCtrl,
-            textDirection: TextDirection.ltr,
-            decoration: InputDecoration(labelText: loc('نام مدل'), hintText: AiConfig.defaultClaudeModel, border: const OutlineInputBorder()),
-            onChanged: (_) => setState(() {}),
-          ),
+          Text(loc('سرویس هوش مصنوعی'), style: Theme.of(context).textTheme.titleMedium),
           const SizedBox(height: 8),
-          Wrap(
-            spacing: 8,
-            runSpacing: 4,
-            children: [
-              for (final (id, name) in _models)
-                ChoiceChip(
-                  label: Text(name),
-                  selected: modelCtrl.text.trim() == id,
-                  onSelected: (_) => setState(() => modelCtrl.text = id),
-                ),
-            ],
+          SegmentedButton<AssistantProvider>(
+            segments: [for (final p in AssistantProvider.values) ButtonSegment(value: p, label: Text(p.label))],
+            selected: {provider},
+            showSelectedIcon: false,
+            onSelectionChanged: (v) => setState(() => provider = v.first),
           ),
-          const SizedBox(height: 4),
-          Text(
-            loc('Opus دقیق‌ترین تحلیل را می‌دهد؛ Sonnet و Haiku سریع‌تر و ارزان‌ترند.'),
-            style: TextStyle(fontSize: 12, color: scheme.onSurfaceVariant),
-          ),
-          gap,
-          TextField(
-            controller: urlCtrl,
-            textDirection: TextDirection.ltr,
-            decoration: InputDecoration(labelText: loc('آدرس API (اختیاری)'), hintText: AiConfig.defaultClaudeUrl, border: const OutlineInputBorder()),
-          ),
-          const SizedBox(height: 6),
-          SwitchListTile(
-            contentPadding: EdgeInsets.zero,
-            value: webSearch,
-            onChanged: (v) => setState(() => webSearch = v),
-            title: Text(loc('جستجو در اینترنت')),
-            subtitle: Text(
-              loc('برای قیمت‌ها و نرخ‌های روز (طلا، ارز، سود بانکی، بورس) در اینترنت جستجو می‌کند. هر جستجو حدود یک سنت هزینه دارد.'),
-              style: const TextStyle(fontSize: 12, height: 1.5),
-            ),
-          ),
-          Text(
-            loc('تغییر مدل و جستجوی اینترنت از گفتگوی تازه‌ی بعدی اعمال می‌شود.'),
-            style: TextStyle(fontSize: 12, color: scheme.onSurfaceVariant),
-          ),
+          const SizedBox(height: 16),
+          ...(provider == AssistantProvider.gemini ? _gemini(scheme) : _claude(scheme)),
           const SizedBox(height: 8),
           Text(
-            loc('کلید و آدرس با تنظیمات هوش مصنوعی (خواندن رسید با Claude) یکی است و فقط روی همین دستگاه ذخیره می‌شود.'),
+            loc('تغییر سرویس، مدل و جستجوی اینترنت از گفتگوی تازه‌ی بعدی اعمال می‌شود.'),
             style: TextStyle(fontSize: 12, color: scheme.onSurfaceVariant),
           ),
           const SizedBox(height: 16),

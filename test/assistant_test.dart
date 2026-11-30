@@ -6,6 +6,7 @@
 import 'dart:convert';
 import 'dart:math';
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
@@ -172,17 +173,67 @@ List<Map<String, dynamic>> toolCall(String id, String name, String inputJson) =>
       ...end('tool_use'),
     ];
 
-typedef SeenRequest = ({Map<String, String> headers, Map<String, dynamic> body});
+typedef SeenRequest = ({Uri url, Map<String, String> headers, Map<String, dynamic> body});
 
 class FakeClaude {
   final requests = <SeenRequest>[];
   final replies = <http.StreamedResponse Function()>[];
 
   http.Client client() => MockClient.streaming((request, body) async {
-        requests.add((headers: request.headers, body: jsonDecode(await body.bytesToString()) as Map<String, dynamic>));
+        requests.add((url: request.url, headers: request.headers, body: jsonDecode(await body.bytesToString()) as Map<String, dynamic>));
         if (replies.isEmpty) return apiError(500, 'api_error', 'no reply prepared');
         return replies.removeAt(0)();
       });
+}
+
+// ---- A stand-in for the Gemini API ----
+
+/// One streamed chunk of a Gemini answer.
+Map<String, dynamic> chunk(List<Map<String, dynamic>> parts, {String? finish}) => {
+      'candidates': [
+        {
+          'content': {'role': 'model', 'parts': parts},
+          if (finish != null) 'finishReason': finish,
+          'index': 0,
+        },
+      ],
+      'modelVersion': 'gemini-test',
+    };
+
+http.StreamedResponse geminiSse(List<Map<String, dynamic>> chunks, {int piece = 9}) {
+  final bytes = utf8.encode(chunks.map((c) => 'data: ${jsonEncode(c)}\r\n\r\n').join());
+  return http.StreamedResponse(
+    Stream.fromIterable([for (var i = 0; i < bytes.length; i += piece) bytes.sublist(i, min(i + piece, bytes.length))]),
+    200,
+    headers: {'content-type': 'text/event-stream'},
+  );
+}
+
+http.StreamedResponse geminiError(int code, String status, String message, [List<Map<String, dynamic>> details = const []]) =>
+    http.StreamedResponse(
+      Stream.value(utf8.encode(jsonEncode({
+        'error': {'code': code, 'message': message, 'status': status, 'details': details},
+      }))),
+      code,
+    );
+
+/// Over the free per-minute quota, or today's.
+http.StreamedResponse geminiQuota({required bool perDay}) => geminiError(429, 'RESOURCE_EXHAUSTED', 'You exceeded your current quota.', [
+      {
+        '@type': 'type.googleapis.com/google.rpc.QuotaFailure',
+        'violations': [
+          {'quotaId': perDay ? 'GenerateRequestsPerDayPerProjectPerModel-FreeTier' : 'GenerateRequestsPerMinutePerProjectPerModel-FreeTier'},
+        ],
+      },
+      {'@type': 'type.googleapis.com/google.rpc.RetryInfo', 'retryDelay': '0s'},
+    ]);
+
+/// The assistant with Gemini ([model] empty: left to the app).
+Future<void> useGemini({String model = 'gemini-test'}) async {
+  final sp = await SharedPreferences.getInstance();
+  await sp.setString('gemini_api_key', 'g-key');
+  await sp.setString('assistant_provider', 'gemini');
+  await sp.setString('assistant_gemini_model', model);
 }
 
 Future<void> pumpFor(WidgetTester tester, [int steps = 10]) async {
@@ -550,10 +601,213 @@ void main() {
     await tester.tap(find.text(loc('وارد کردن کلید')));
     await pumpFor(tester);
     expect(find.byType(AssistantSettingsScreen), findsOneWidget);
+    // Without any key, Gemini (whose key is free) comes first.
+    await tester.enterText(find.widgetWithText(TextField, 'Gemini API Key'), 'g-new');
+    await tester.tap(find.text(tr('save')));
+    await pumpFor(tester);
+    var saved = await AssistantSettings.load();
+    expect([saved.provider, saved.geminiKey], [AssistantProvider.gemini, 'g-new']);
+    // Or Claude.
+    await tester.tap(find.text('Claude').first);
+    await pumpFor(tester);
     await tester.enterText(find.widgetWithText(TextField, 'Claude API Key'), 'sk-new');
     await tester.tap(find.text(tr('save')));
     await pumpFor(tester);
-    expect((await AssistantSettings.load()).key, 'sk-new');
+    saved = await AssistantSettings.load();
+    expect([saved.provider, saved.claudeKey, saved.geminiKey], [AssistantProvider.claude, 'sk-new', 'g-new']);
+  });
+
+  test("the tools in Gemini's schema dialect", () {
+    final declarations = geminiFunctionDeclarations();
+    expect(declarations.map((d) => d['name']), ['find_transactions', 'get_totals', 'get_upcoming_payments', 'get_financial_overview']);
+    final totals = declarations[1]['parameters'] as Map;
+    expect(totals['type'], 'OBJECT');
+    expect(totals['required'], ['group_by']);
+    expect(totals['properties']['group_by'], allOf(containsPair('type', 'STRING'), containsPair('format', 'enum')));
+    expect(totals['properties']['limit']['type'], 'INTEGER');
+    expect(declarations[3].containsKey('parameters'), isFalse);
+  });
+
+  test('Gemini: a tool call runs here; its thought signatures go back as they came', () async {
+    await useGemini();
+    fake.replies.addAll([
+      () => geminiSse([
+            chunk([
+              {
+                'functionCall': {
+                  'name': 'get_totals',
+                  'args': {'group_by': 'category'},
+                },
+                'thoughtSignature': 'sig-1',
+              },
+            ], finish: 'STOP'),
+          ]),
+      () => geminiSse([
+            chunk([
+              {'text': 'خوراک '},
+            ]),
+            chunk([
+              {'text': 'بیشترین است.'},
+            ]),
+            chunk([
+              {'text': '', 'thoughtSignature': 'sig-2'},
+            ], finish: 'STOP'),
+          ]),
+    ]);
+    final chat = AssistantChat();
+    await chat.send('هزینه‌هایم کجا می‌رود؟');
+    expect(chat.error, isNull);
+    final first = fake.requests[0];
+    expect(first.url.path, '/v1beta/models/gemini-test:streamGenerateContent');
+    expect(first.url.queryParameters['alt'], 'sse');
+    expect(first.headers['x-goog-api-key'], 'g-key');
+    final b1 = first.body;
+    final system = (b1['systemInstruction'] as Map)['parts'] as List;
+    expect(system.first['text'], contains('no live market data'));
+    expect(system.last['text'], contains('Data summary'));
+    expect(((b1['tools'] as List).single as Map)['functionDeclarations'], hasLength(4));
+    expect(b1['contents'], [
+      {
+        'role': 'user',
+        'parts': [
+          {'text': 'هزینه‌هایم کجا می‌رود؟'},
+        ],
+      },
+    ]);
+    final b2 = fake.requests[1].body;
+    expect(jsonEncode(b2['systemInstruction']), jsonEncode(b1['systemInstruction']));
+    final contents = b2['contents'] as List;
+    expect(contents[1], {
+      'role': 'model',
+      'parts': [
+        {
+          'functionCall': {
+            'name': 'get_totals',
+            'args': {'group_by': 'category'},
+          },
+          'thoughtSignature': 'sig-1',
+        },
+      ],
+    });
+    final response = ((contents[2]['parts'] as List).single as Map)['functionResponse'] as Map;
+    expect(response['name'], 'get_totals');
+    expect(response['response']['result'], contains('Totals of expenses'));
+    expect(chat.items.last.text, 'خوراک بیشترین است.');
+    expect(chat.items.last.steps, [loc('جمع‌زدن درآمد و هزینه‌ها')]);
+    final saved = (await AssistantStore.load())!;
+    expect(saved.provider, AssistantProvider.gemini);
+    expect(saved.messages, hasLength(4));
+    expect((saved.messages[3]['parts'] as List).last, {'text': '', 'thoughtSignature': 'sig-2'});
+  });
+
+  test('Gemini: the app picks the model; one that is gone makes way, then the chat keeps its model', () async {
+    await useGemini(model: '');
+    // The models this key can use, as remembered from Google's list.
+    final sp = await SharedPreferences.getInstance();
+    await sp.setString(
+      'gemini_models_cache',
+      jsonEncode({
+        'key': sha256.convert(utf8.encode('g-key')).toString().substring(0, 16),
+        'at': DateTime.now().toIso8601String(),
+        'models': ['gemini-9-flash-lite', 'gemini-9-flash', 'gemma-3-27b-it'],
+      }),
+    );
+    fake.replies.addAll([
+      () => geminiError(404, 'NOT_FOUND', 'models/gemini-9-flash is not found'),
+      () => geminiSse([
+            chunk([
+              {'text': 'سلام'},
+            ], finish: 'STOP'),
+          ]),
+      () => geminiSse([
+            chunk([
+              {'text': 'دوباره سلام'},
+            ], finish: 'STOP'),
+          ]),
+    ]);
+    final chat = AssistantChat();
+    await chat.send('سلام');
+    expect(chat.error, isNull);
+    // Flash before Flash-Lite, no Gemma.
+    expect(fake.requests.map((r) => r.url.pathSegments.last), ['gemini-9-flash:streamGenerateContent', 'gemini-9-flash-lite:streamGenerateContent']);
+    expect((await AssistantStore.load())!.profile.model, 'gemini-9-flash-lite');
+    await chat.send('باز هم');
+    expect(fake.requests.last.url.pathSegments.last, 'gemini-9-flash-lite:streamGenerateContent');
+  });
+
+  test('Gemini: errors are said plainly; a full minute is waited out', () async {
+    await useGemini();
+    final chat = AssistantChat();
+    fake.replies.add(() => geminiError(400, 'FAILED_PRECONDITION', 'User location is not supported for the API use.'));
+    await chat.send('سلام');
+    expect(chat.error!.message, contains('تغییر IP'));
+
+    fake.replies.addAll([
+      () => geminiQuota(perDay: false),
+      () => geminiSse([
+            chunk([
+              {'text': 'سلام!'},
+            ], finish: 'STOP'),
+          ]),
+    ]);
+    await chat.send('سلام');
+    expect(chat.error, isNull);
+    expect(chat.items.last.text, 'سلام!');
+
+    fake.replies.add(() => geminiQuota(perDay: true));
+    await chat.send('؟');
+    expect(chat.error!.message, contains('روزانه'));
+
+    fake.replies.add(() => geminiSse([
+          {
+            'promptFeedback': {'blockReason': 'SAFETY'},
+          },
+        ]));
+    await chat.send('؟');
+    expect(chat.error!.message, contains('پاسخ نداد'));
+    expect((await AssistantStore.load())!.messages, hasLength(2));
+  });
+
+  test("Gemini's messages are shown like Claude's", () {
+    final items = assistantChatItems([
+      {
+        'role': 'user',
+        'parts': [
+          {'text': '<app_note> the data changed </app_note>'},
+          {'text': 'سوال'},
+        ],
+      },
+      {
+        'role': 'model',
+        'parts': [
+          {
+            'functionCall': {'name': 'find_transactions', 'args': <String, dynamic>{}},
+            'thoughtSignature': 's',
+          },
+        ],
+      },
+      {
+        'role': 'user',
+        'parts': [
+          {
+            'functionResponse': {
+              'name': 'find_transactions',
+              'response': {'result': '...'},
+            },
+          },
+        ],
+      },
+      {
+        'role': 'model',
+        'parts': [
+          {'text': 'thinking it over', 'thought': true},
+          {'text': 'جواب '},
+          {'text': 'کامل'},
+        ],
+      },
+    ]);
+    expect(items.map((i) => (i.fromUser, i.text)), [(true, 'سوال'), (false, 'جواب کامل')]);
+    expect(items.last.steps, [loc('جستجوی تراکنش‌ها')]);
   });
 }
 
