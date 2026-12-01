@@ -1,7 +1,9 @@
 // Reminders, against a stand-in for Android's notifications: what is planned
 // for the saved transactions, that a change is followed right away (also
 // one that came from the other device or a restored backup), that only what
-// changed is handed to Android again, and the trial version's short ones.
+// changed is handed to Android again, the trial version's short ones, and
+// what makes them come with the app closed: exact when Android allows it,
+// planned again by the background job, and the test notification.
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
@@ -13,6 +15,12 @@ import 'package:shared_preferences/shared_preferences.dart';
 final pending = <int, Map<dynamic, dynamic>>{};
 final shown = <Map<dynamic, dynamic>>[];
 var scheduled = 0, cancelled = 0;
+
+/// What Android allows: exact reminders ("Alarms & reminders"); refused:
+/// turned off after the app asked, so Android refuses an exact one.
+var exactOk = false, exactRefused = false;
+
+String modeOf(Map<dynamic, dynamic> a) => (a['platformSpecifics'] as Map)['scheduleMode'] as String;
 
 DateTime day(int inDays, [int hour = 0]) {
   final n = DateTime.now();
@@ -59,7 +67,12 @@ void main() {
             return [
               for (final e in pending.entries) {'id': e.key, 'title': e.value['title'], 'body': e.value['body'], 'payload': e.value['payload']},
             ];
+          case 'canScheduleExactNotifications':
+            return exactOk;
           case 'zonedSchedule':
+            if (exactRefused && modeOf(a as Map) != 'inexactAllowWhileIdle') {
+              throw PlatformException(code: 'exact_alarms_not_permitted');
+            }
             scheduled++;
             pending[(a as Map)['id'] as int] = a;
           case 'cancel':
@@ -91,6 +104,7 @@ void main() {
     pending.clear();
     shown.clear();
     scheduled = cancelled = 0;
+    exactOk = exactRefused = false;
   });
 
   test('a day before each of the next five payments, at 9:00', () async {
@@ -218,6 +232,58 @@ void main() {
     expect(kept, hasLength(400));
     expect(kept.any((p) => p.channel == 'app_notices'), isTrue);
     expect(kept.where((p) => p.channel == 'recurring_due').map((p) => p.id).reduce((a, b) => a > b ? a : b), 398);
+  });
+
+  group('with the app closed', () {
+    test('exact when Android allows it, and all set again when that changes', () async {
+      final loan = monthly('1700000000000015', from: day(3), installments: 12);
+      await Store.saveTransactions([loan]);
+      await plan();
+      expect(pending.values.map(modeOf).toSet(), {'inexactAllowWhileIdle'});
+      // "Alarms & reminders" turned on: the next planning sets each one again.
+      exactOk = true;
+      scheduled = 0;
+      await plan();
+      expect(scheduled, 5);
+      expect(pending.values.map(modeOf).toSet(), {'exactAllowWhileIdle'});
+      scheduled = 0;
+      await plan();
+      expect(scheduled, 0);
+    });
+
+    test('an exact one Android refuses is set as close as it lets', () async {
+      exactOk = exactRefused = true;
+      final loan = monthly('1700000000000016', from: day(3), installments: 2);
+      await Store.saveTransactions([loan]);
+      await plan();
+      expect(pending, hasLength(2));
+      expect(pending.values.map(modeOf).toSet(), {'inexactAllowWhileIdle'});
+    });
+
+    test("the background job plans them from the saved data, in the app's language, lost ones too", () async {
+      final loan = monthly('1700000000000017', from: day(3), installments: 12);
+      await Store.saveTransactions([loan]);
+      await Store.saveLanguage(AppLanguage.en);
+      await planRemindersInBackground();
+      expect(currentLanguage.value, AppLanguage.en);
+      final mine = pending.values.where((a) => a['payload'] == loan.id).toList();
+      expect(mine, hasLength(5));
+      // (Its text in English: no Persian letters or digits.)
+      expect('${mine.first['body']}', isNot(matches(RegExp('[\u0600-\u06FF]'))));
+      // Android lost them (a phone maker's cleaner): back on the next run.
+      pending.clear();
+      await planRemindersInBackground();
+      expect(pending.values.where((a) => a['payload'] == loan.id), hasLength(5));
+    });
+
+    test('a test notification a minute later, which planning leaves alone', () async {
+      expect(await NotificationService.instance.sendTest(), isTrue);
+      final t = pending[NotificationService.testId]!;
+      expect(t['title'], 'اعلان آزمایشی');
+      expect(whenOf(t).difference(DateTime.now()).inSeconds, inInclusiveRange(50, 61));
+      await plan(full: true);
+      expect(pending.keys, [NotificationService.testId]);
+    });
   });
 
   group('the trial version', () {

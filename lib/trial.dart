@@ -544,6 +544,47 @@ class AppChannel {
     }
   }
 
+  /// Whether Android holds the app back in the background to save battery
+  /// (reminders may then come late, or only once it is opened).
+  static Future<bool> batteryRestricted() async {
+    if (!NotificationService.onAndroid) return false;
+    try {
+      return await _channel.invokeMethod<bool>('batteryRestricted') ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Asks Android to let the app run in the background.
+  static Future<bool> liftBatteryRestriction() async {
+    if (!NotificationService.onAndroid) return false;
+    try {
+      return await _channel.invokeMethod<bool>('liftBatteryRestriction') ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// The app's page in Android's settings.
+  static Future<bool> openAppSettings() async {
+    if (!NotificationService.onAndroid) return false;
+    try {
+      return await _channel.invokeMethod<bool>('openAppSettings') ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Who made the phone ("Xiaomi", "samsung"...).
+  static Future<String> manufacturer() async {
+    if (!NotificationService.onAndroid) return '';
+    try {
+      return await _channel.invokeMethod<String>('manufacturer') ?? '';
+    } catch (_) {
+      return '';
+    }
+  }
+
   /// The data another app handed over (once), if any.
   static Future<String?> takeIncoming() async {
     if (!Platform.isAndroid) return null;

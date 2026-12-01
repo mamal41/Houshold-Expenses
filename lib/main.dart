@@ -29,6 +29,7 @@ import 'package:image/image.dart' as img;
 import 'assistant.dart';
 import 'category_filter.dart';
 import 'release_notes.dart';
+import 'reminders.dart';
 import 'sync.dart';
 import 'trial.dart';
 import 'ui_translations.dart';
@@ -38,6 +39,7 @@ export 'assistant.dart';
 export 'assistant_data.dart';
 export 'category_filter.dart';
 export 'release_notes.dart';
+export 'reminders.dart';
 export 'trial.dart';
 
 void main() async {
@@ -1955,16 +1957,21 @@ class NotificationService {
   @visibleForTesting
   static bool debugAndroid = false;
 
+  /// Android, or a test standing in for it.
+  static bool get onAndroid => Platform.isAndroid || debugAndroid;
+
   /// Tests plan the reminders themselves ([replan]) instead of after each
   /// save.
   @visibleForTesting
   static bool autoReplan = true;
 
-  Future<void> init() async {
+  /// [background]: in Android's background job (no screen to open a
+  /// tapped notification on).
+  Future<void> init({bool background = false}) async {
     if (_initialized) return;
     // Reminders are a phone feature; on Windows every call below is a no-op
     // (_initialized stays false).
-    if (!Platform.isAndroid && !debugAndroid) return;
+    if (!onAndroid) return;
     tz_data.initializeTimeZones();
     const androidInit = AndroidInitializationSettings('@mipmap/ic_launcher');
     await _plugin.initialize(
@@ -1973,13 +1980,74 @@ class NotificationService {
     );
     // The app may have been cold-started BY tapping a notification - handle
     // that case too, once the navigator exists.
-    final launchDetails = await _plugin.getNotificationAppLaunchDetails();
-    if (launchDetails?.didNotificationLaunchApp ?? false) {
-      final payload = launchDetails?.notificationResponse?.payload;
-      WidgetsBinding.instance.addPostFrameCallback((_) => openTransactionFromNotification(payload));
+    if (!background) {
+      final launchDetails = await _plugin.getNotificationAppLaunchDetails();
+      if (launchDetails?.didNotificationLaunchApp ?? false) {
+        final payload = launchDetails?.notificationResponse?.payload;
+        WidgetsBinding.instance.addPostFrameCallback((_) => openTransactionFromNotification(payload));
+      }
     }
     _initialized = true;
   }
+
+  AndroidFlutterLocalNotificationsPlugin? get _android =>
+      _plugin.resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>();
+
+  /// Whether the app may show notifications at all (Android 13+ asks).
+  Future<bool> notificationsAllowed() async {
+    if (!_initialized) return false;
+    try {
+      return await _android?.areNotificationsEnabled() ?? true;
+    } catch (_) {
+      return true;
+    }
+  }
+
+  /// Whether reminders can come at their exact time (Android 12+ lets the
+  /// person turn this off). Without it Android may hold them back for hours
+  /// - for an app that hasn't been opened for a while, until it is opened.
+  Future<bool> exactAllowed() async {
+    if (!_initialized) return false;
+    try {
+      return await _android?.canScheduleExactNotifications() ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Opens Android's page for exact reminders ("Alarms & reminders").
+  Future<void> askExact() async {
+    if (!_initialized) return;
+    try {
+      await _android?.requestExactAlarmsPermission();
+    } catch (_) {}
+  }
+
+  static const testId = 199999999;
+
+  /// A test notification in [after] (to see one come with the app closed).
+  Future<bool> sendTest({Duration after = const Duration(minutes: 1)}) async {
+    if (!_initialized) return false;
+    try {
+      await _schedule(
+        PlannedReminder(
+          id: testId,
+          when: DateTime.now().add(after),
+          title: loc('اعلان آزمایشی'),
+          body: loc('یادآوری‌های برنامه به همین شکل، حتی وقتی برنامه بسته است، می‌رسند.'),
+          channel: 'recurring_due',
+        ),
+        await _scheduleMode(),
+      );
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Exact when Android allows it, otherwise as close as Android lets.
+  Future<AndroidScheduleMode> _scheduleMode() async =>
+      await exactAllowed() ? AndroidScheduleMode.exactAllowWhileIdle : AndroidScheduleMode.inexactAllowWhileIdle;
 
   Future<void> requestPermission() async {
     if (!_initialized) return;
@@ -2061,18 +2129,21 @@ class NotificationService {
       plan.addAll(returns);
       plan.addAll(Entitlements.notices(now));
       final wanted = limitReminders(arrangeReminders(plan));
-      final next = {for (final r in wanted) '${r.id}': r.signature};
+      final mode = await _scheduleMode();
+      final next = {for (final r in wanted) '${r.id}': r.signature, '_mode': mode.name};
       final sp = await SharedPreferences.getInstance();
       var last = const <String, dynamic>{};
       try {
         last = (jsonDecode(sp.getString(_planKey) ?? '{}') as Map).cast<String, dynamic>();
       } catch (_) {}
+      // Exact reminders allowed (or no longer): all of them set again.
+      final again = full || last['_mode'] != mode.name;
       final pending = {for (final p in await _plugin.pendingNotificationRequests()) p.id};
       await Future.wait([
         for (final id in pending)
-          if (!next.containsKey('$id')) _plugin.cancel(id),
+          if (!next.containsKey('$id') && id != testId) _plugin.cancel(id),
         for (final r in wanted)
-          if (full || !pending.contains(r.id) || last['${r.id}'] != next['${r.id}']) _schedule(r),
+          if (again || !pending.contains(r.id) || last['${r.id}'] != next['${r.id}']) _schedule(r, mode),
       ]);
       await sp.setString(_planKey, jsonEncode(next));
       // A deadline reminded of by a scheduled reminder isn't reminded of a
@@ -2089,16 +2160,28 @@ class NotificationService {
     }
   }
 
-  Future<void> _schedule(PlannedReminder r) => _plugin.zonedSchedule(
-        r.id,
-        r.title,
-        r.body,
-        _asTZDateTime(r.when),
-        _details(r.channel),
-        androidScheduleMode: AndroidScheduleMode.inexactAllowWhileIdle,
-        uiLocalNotificationDateInterpretation: UILocalNotificationDateInterpretation.absoluteTime,
-        payload: r.payload, // tapping it opens the transaction
-      );
+  /// Hands [r] to Android. An exact alarm Android refuses (the person
+  /// turned exact reminders off in the meantime) is set as close as
+  /// Android lets instead.
+  Future<void> _schedule(PlannedReminder r, AndroidScheduleMode mode) async {
+    Future<void> set(AndroidScheduleMode m) => _plugin.zonedSchedule(
+          r.id,
+          r.title,
+          r.body,
+          _asTZDateTime(r.when),
+          _details(r.channel),
+          androidScheduleMode: m,
+          uiLocalNotificationDateInterpretation: UILocalNotificationDateInterpretation.absoluteTime,
+          payload: r.payload, // tapping it opens the transaction
+        );
+    if (mode == AndroidScheduleMode.inexactAllowWhileIdle) return set(mode);
+    try {
+      await set(mode);
+    } catch (_) {
+      // (A PlatformException from Android.)
+      await set(AndroidScheduleMode.inexactAllowWhileIdle);
+    }
+  }
 
   /// The Android channel of each kind of reminder (each can be turned off on
   /// its own in the phone's settings).
@@ -2196,7 +2279,8 @@ class NotificationService {
     if (!alreadyCancelled) await cancelForTransaction(t.id);
     // All the schedule calls in parallel instead of one after the other -
     // awaiting each made saving a recurring transaction feel slow.
-    await Future.wait(recurringReminders(t, categoryName, DateTime.now()).map(_schedule));
+    final mode = await _scheduleMode();
+    await Future.wait(recurringReminders(t, categoryName, DateTime.now()).map((r) => _schedule(r, mode)));
   }
 }
 
@@ -5245,6 +5329,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
             trailing: const Icon(Icons.chevron_left),
             onTap: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const SyncSettingsScreen())),
           ),
+          // Reminders are a phone feature.
+          if (NotificationService.onAndroid)
+            ListTile(
+              leading: const Icon(Icons.notifications_active_outlined),
+              title: Text(loc('اعلان‌ها و یادآوری‌ها')),
+              subtitle: Text(loc('یادآوری‌ها حتی وقتی برنامه بسته است • اعلان آزمایشی')),
+              trailing: const Icon(Icons.chevron_left),
+              onTap: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const ReminderSettingsScreen())),
+            ),
           ListTile(
             leading: const Icon(Icons.lock_outline),
             title: Text(loc('قفل برنامه')),
@@ -8043,6 +8136,11 @@ class _HomeScreenState extends State<HomeScreen> with RouteAware, SingleTickerPr
           checkIncomingBackup,
           NotificationService.instance.askPermissionOnce,
           NotificationService.instance.rescheduleAll,
+          // Reminders planned again twice a day in the background, and once
+          // the offer to let the app run there (reminders come with the app
+          // closed).
+          startBackgroundReminders,
+          () => offerBackgroundReminders(context, onlyWithReminders: true),
           SyncService.instance.start,
           WindowsUpdater.instance.checkAtStart,
           retryPendingCategoryIcons,
@@ -22508,6 +22606,8 @@ class _TransactionEditorState extends State<TransactionEditor> {
                 }
                 _dirty = true;
               });
+              // Once: so that its reminders come with the app closed too.
+              if (v && context.mounted) await offerBackgroundReminders(context);
             },
           ),
           if (notifyEnabled) ...[

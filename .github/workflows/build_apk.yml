@@ -88,10 +88,21 @@ jobs:
           # are lost.
           MANIFEST="android/app/src/main/AndroidManifest.xml"
           sed -i '/<manifest /a\    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>' "$MANIFEST"
+          # Reminders at their exact time: without it Android may hold them
+          # back for hours, or until the app is opened. USE_EXACT_ALARM
+          # (Android 13+) comes with the install; Android 12 has
+          # SCHEDULE_EXACT_ALARM.
+          sed -i '/<manifest /a\    <uses-permission android:name="android.permission.USE_EXACT_ALARM"/>' "$MANIFEST"
+          sed -i '/<manifest /a\    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" android:maxSdkVersion="32"/>' "$MANIFEST"
+          # Asking Android to let the app run in the background (battery
+          # optimization), so that its reminders come with the app closed.
+          sed -i '/<manifest /a\    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"/>' "$MANIFEST"
           sed -i 's#</application>#    <receiver android:exported="false" android:name="com.dexterous.flutterlocalnotifications.ScheduledNotificationReceiver" />\n        <receiver android:exported="false" android:name="com.dexterous.flutterlocalnotifications.ScheduledNotificationBootReceiver">\n            <intent-filter>\n                <action android:name="android.intent.action.BOOT_COMPLETED"/>\n                <action android:name="android.intent.action.MY_PACKAGE_REPLACED"/>\n                <action android:name="android.intent.action.QUICKBOOT_POWERON" />\n                <action android:name="com.htc.intent.action.QUICKBOOT_POWERON"/>\n            </intent-filter>\n        </receiver>\n    </application>#' "$MANIFEST"
           echo "--- AndroidManifest.xml ---"; cat "$MANIFEST"
           grep -q ScheduledNotificationReceiver "$MANIFEST"
           grep -q ScheduledNotificationBootReceiver "$MANIFEST"
+          grep -q USE_EXACT_ALARM "$MANIFEST"
+          grep -q REQUEST_IGNORE_BATTERY_OPTIMIZATIONS "$MANIFEST"
       - name: Add the app's own Android code (store page, backups handed over from other apps)
         run: |
           # MainActivity (still a FlutterFragmentActivity for local_auth) with
@@ -366,6 +377,14 @@ jobs:
           # (Into files first: a "! ... | grep" check never fails a step.)
           "$AAPT" dump permissions ModiriatMali-Bazaar.apk > bazaar-permissions.txt
           if grep -q -e REQUEST_INSTALL_PACKAGES -e READ_MEDIA_VIDEO bazaar-permissions.txt; then fail "Bazaar APK: a permission it must not have"; fi
+          # Reminders that come with the app closed, in every APK.
+          for APK in ModiriatMali.apk ModiriatMali-Bazaar.apk; do
+            [ -f "$APK" ] || continue
+            "$AAPT" dump permissions "$APK" > reminder-permissions.txt
+            for PERM in USE_EXACT_ALARM RECEIVE_BOOT_COMPLETED REQUEST_IGNORE_BATTERY_OPTIMIZATIONS; do
+              grep -q "$PERM" reminder-permissions.txt || fail "$APK: no $PERM"
+            done
+          done
           if [ -f ModiriatMali.apk ]; then
             "$AAPT" dump badging ModiriatMali.apk > github-badging.txt
             grep -q "package: name='com.personalfinance.personal_finance'" github-badging.txt || fail "GitHub APK: wrong package"
@@ -425,6 +444,9 @@ jobs:
           "$AAPT" dump permissions ModiriatMali-Bazaar-Trial.apk > trial-permissions.txt
           tee -a "$GITHUB_STEP_SUMMARY" < trial-permissions.txt
           if grep -q -e REQUEST_INSTALL_PACKAGES -e READ_MEDIA_VIDEO trial-permissions.txt; then fail "trial APK: a permission it must not have"; fi
+          for PERM in USE_EXACT_ALARM RECEIVE_BOOT_COMPLETED REQUEST_IGNORE_BATTERY_OPTIMIZATIONS; do
+            grep -q "$PERM" trial-permissions.txt || fail "trial APK: no $PERM"
+          done
           "$AAPT" dump badging ModiriatMali-Bazaar-Trial.apk > trial-badging.txt
           grep -E "package: name=|application-label:" trial-badging.txt | tee -a "$GITHUB_STEP_SUMMARY"
           grep -q "package: name='com.personalfinance.personal_finance.bazaar.trial'" trial-badging.txt || fail "trial APK: wrong package"
