@@ -9,10 +9,16 @@ import 'main.dart';
 /// Raised with every Bazaar release that brings something to tell (with
 /// its notes added to [releaseNoteHistory]): after updating, the notes of
 /// every release not seen yet are shown once. A new install shows none.
-const kReleaseNotesVersion = 5;
+const kReleaseNotesVersion = 6;
 
 /// What each release brought, in short lines, the newest first.
 List<(int, List<(IconData, String)>)> releaseNoteHistory() => [
+      (6, [
+        (Icons.menu_open, loc('منوی برنامه مرتب شد: گزینه‌ها در گروه‌های «تراکنش‌ها»، «برنامه‌ریزی و بودجه»، «تحلیل» و «حساب‌ها و داده‌ها» هستند و هر گروه با یک ضربه باز و بسته می‌شود.')),
+        (Icons.tab_outlined, loc('صفحه‌های هم‌خانواده یکی شدند و با زبانه از هم جدا می‌شوند: «پرداخت‌های پیش‌رو» با تقویم ماه، «بودجه‌ی ماهانه» با بودجه‌بندی صفر-پایه، و «پس‌انداز» با پیشنهاد پس‌انداز. پیش‌نویس‌ها و تکراری‌ها هم یک گزینه شدند.')),
+        (Icons.date_range_outlined, loc('فهرست تراکنش‌ها از صفحه‌ی اصلی به «همه‌ی تراکنش‌ها» رفت؛ آن‌جا با یک ضربه تراکنش‌های این ماه، ماه قبل، ۳ ماه اخیر، امسال، یا هر ماه و بازه‌ی دلخواه را ببینید.')),
+        (Icons.rule_folder_outlined, loc('تراکنش‌هایی که با حذف یک دسته‌بندی جابه‌جا شده‌اند، حالا در صفحه‌ی «دسته‌بندی‌ها» هستند.')),
+      ]),
       (5, [
         (Icons.notifications_active_outlined, loc('یادآوری‌ها سر وقت می‌رسند، حتی اگر برنامه بسته باشد یا چند روز باز نشده باشد.')),
         (Icons.battery_charging_full_outlined, loc('در «تنظیمات › اعلان‌ها و یادآوری‌ها» ببینید چیزی جلوی یادآوری‌ها را نگرفته باشد، محدودیت باتری را بردارید و یک اعلان آزمایشی بفرستید.')),

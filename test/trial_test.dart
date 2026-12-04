@@ -189,6 +189,11 @@ void main() {
       await tester.pumpWidget(MaterialApp(home: Scaffold(key: key, drawer: const AppDrawer(currentIndex: 0), body: const SizedBox())));
       key.currentState!.openDrawer();
       await tester.pumpAndSettle();
+      // Its groups opened (they start folded).
+      for (var i = 0; i < MenuGroup.values.length; i++) {
+        await tester.tap(find.byType(MenuGroupHeader).at(i));
+        await tester.pumpAndSettle();
+      }
       expect(find.byType(PremiumBadge), findsNWidgets(premiumMenuIndices.length));
       expect(find.text('${loc('نسخه‌ی آزمایشی')} • ${locf('{0} روز مانده', [persianDigits('${Entitlements.daysLeft}')])}'), findsOneWidget);
     });

@@ -28,6 +28,7 @@ import 'package:share_plus/share_plus.dart';
 import 'package:image/image.dart' as img;
 import 'assistant.dart';
 import 'category_filter.dart';
+import 'menu_tabs.dart';
 import 'release_notes.dart';
 import 'reminders.dart';
 import 'sync.dart';
@@ -38,6 +39,7 @@ import 'updater.dart';
 export 'assistant.dart';
 export 'assistant_data.dart';
 export 'category_filter.dart';
+export 'menu_tabs.dart';
 export 'release_notes.dart';
 export 'reminders.dart';
 export 'trial.dart';
@@ -4356,7 +4358,7 @@ const desktopWideRoute = 'wide';
 
 /// Menu entries whose screens use the whole width on a computer (overviews,
 /// lists with columns, charts); the others are forms and settings.
-const desktopWideScreens = {0, 12, 8, 10, 7, 17, 21, 22};
+const desktopWideScreens = {0, 12, 8, 7, 17, 21};
 
 /// Page transitions on a computer, with each page's width: the first page
 /// (Home) and pages pushed as [desktopWideRoute] fill the window, any
@@ -4771,76 +4773,169 @@ class _PinLockScreenState extends State<PinLockScreen> {
   }
 }
 
+/// The groups of the app menu, each folding in and out on the phone.
+enum MenuGroup { transactions, planning, analysis, data }
+
+extension MenuGroupX on MenuGroup {
+  String get label => switch (this) {
+        MenuGroup.transactions => tr('section_transactions'),
+        MenuGroup.planning => loc('برنامه‌ریزی و بودجه'),
+        MenuGroup.analysis => loc('تحلیل'),
+        MenuGroup.data => loc('حساب‌ها و داده‌ها'),
+      };
+  IconData get icon => switch (this) {
+        MenuGroup.transactions => Icons.receipt_long_outlined,
+        MenuGroup.planning => Icons.event_note_outlined,
+        MenuGroup.analysis => Icons.insights_outlined,
+        MenuGroup.data => Icons.folder_open_outlined,
+      };
+}
+
 /// One entry of the app menu (the phone's slide-out menu and the
-/// permanent side menu on a computer). [premium]: in the trial version, one
-/// of the full version's (marked; once the trial is over it opens what the
-/// full version has instead).
-typedef AppMenuEntry = ({int index, IconData icon, String label, Widget Function() builder, String? section, bool premium});
+/// permanent side menu on a computer). [group]: the group it is listed in
+/// (none: on its own, at the top or the bottom). [premium]: in the trial
+/// version, one of the full version's (marked; once the trial is over it
+/// opens what the full version has instead).
+typedef AppMenuEntry = ({int index, IconData icon, String label, Widget Function() builder, MenuGroup? group, bool premium});
 
 List<AppMenuEntry> appMenuEntries() {
-  AppMenuEntry e(int i, IconData icon, String label, Widget Function() b, [String? section]) {
+  AppMenuEntry e(int i, IconData icon, String label, Widget Function() b, [MenuGroup? group]) {
     final premium = Entitlements.isTrial && premiumMenuIndices.contains(i);
     return (
       index: i,
       icon: icon,
       label: label,
       builder: premium && !Entitlements.premium ? () => PremiumScreen(feature: label) : b,
-      section: section,
+      group: group,
       premium: premium,
     );
   }
 
+  const tx = MenuGroup.transactions, plan = MenuGroup.planning, analysis = MenuGroup.analysis, data = MenuGroup.data;
   return [
     e(0, Icons.home_outlined, tr('home'), () => const HomeScreen()),
     // The chat with Claude or Gemini about one's own data: in the versions
     // outside Cafe Bazaar (it needs one's own key).
     if (!kBazaar) e(25, Icons.auto_awesome_outlined, loc('دستیار مالی (هوش مصنوعی)'), () => const FinanceAssistantScreen()),
-    e(12, Icons.list_alt, tr('all_transactions'), () => const AllTransactionsScreen(), tr('section_transactions')),
-    e(23, Icons.repeat, loc('تراکنش‌های تکرارشونده'), () => const RecurringTransactionsScreen()),
-    e(21, Icons.edit_note_outlined, loc('تراکنش‌های پیش‌نویس'), () => const DraftsScreen()),
-    e(22, Icons.content_copy_outlined, loc('تراکنش‌های تکراری'), () => const DraftsScreen(initialTab: 2)),
-    e(13, Icons.swap_horiz, tr('transfer_between_accounts'), () => const TransferScreen()),
-    e(19, Icons.upload_file_outlined, tr('csv_import_title'), () => const CsvImportScreen()),
-    e(8, Icons.upcoming_outlined, tr('upcoming_payments'), () => const UpcomingPaymentsScreen(), tr('section_planning')),
-    e(10, Icons.calendar_month_outlined, tr('month_calendar'), () => const MonthCalendarScreen()),
-    e(9, Icons.trending_up, tr('expense_forecast'), () => const ForecastScreen()),
-    e(14, Icons.flag_outlined, tr('budget_goals'), () => const BudgetGoalsScreen(), tr('section_budget_goals')),
-    e(18, Icons.pie_chart_outline, tr('zero_based_budget_title'), () => const ZeroBasedBudgetScreen()),
-    e(15, Icons.savings_outlined, tr('savings_goals'), () => const SavingsGoalsScreen()),
-    e(16, Icons.lightbulb_outline, tr('savings_suggestion_title'), () => const SavingsSuggestionScreen()),
-    e(7, Icons.bar_chart_outlined, tr('full_reporting'), () => const ReportsScreen(), tr('section_reports')),
-    e(17, Icons.show_chart, tr('net_worth_title'), () => const NetWorthScreen()),
-    e(20, Icons.shopping_cart_outlined, tr('shopping_lists_title'), () => const ShoppingListsScreen(), tr('section_shopping')),
-    e(2, Icons.account_balance_wallet_outlined, tr('accounts'), () => const AccountManagementScreen(), tr('section_settings_data')),
-    e(1, Icons.category_outlined, tr('category_management'), () => const CategoryManagementScreen()),
-    e(5, Icons.rule_folder_outlined, tr('affected_by_category_delete'), () => const AffectedTransactionsScreen()),
-    e(6, Icons.backup_outlined, tr('backup_restore_title'), () => const BackupRestoreScreen()),
+    e(12, Icons.list_alt, tr('all_transactions'), () => const AllTransactionsScreen(), tx),
+    e(23, Icons.repeat, loc('تراکنش‌های تکرارشونده'), () => const RecurringTransactionsScreen(), tx),
+    // Drafts and likely duplicates: one page, each in its own tab.
+    e(21, Icons.edit_note_outlined, loc('پیش‌نویس‌ها و تکراری‌ها'), () => const DraftsScreen(), tx),
+    e(13, Icons.swap_horiz, tr('transfer_between_accounts'), () => const TransferScreen(), tx),
+    e(19, Icons.upload_file_outlined, tr('csv_import_title'), () => const CsvImportScreen(), tx),
+    // Upcoming payments with the month's calendar, the budget with its
+    // zero-based view, savings goals with the savings suggestion: each two
+    // pages in one, under tabs.
+    e(8, Icons.upcoming_outlined, loc('پرداخت‌های پیش‌رو'), () => const UpcomingHubScreen(), plan),
+    e(14, Icons.pie_chart_outline, loc('بودجه‌ی ماهانه'), () => const BudgetHubScreen(), plan),
+    e(15, Icons.savings_outlined, loc('پس‌انداز'), () => const SavingsHubScreen(), plan),
+    e(20, Icons.shopping_cart_outlined, tr('shopping_lists_title'), () => const ShoppingListsScreen(), plan),
+    e(7, Icons.bar_chart_outlined, tr('full_reporting'), () => const ReportsScreen(), analysis),
+    e(9, Icons.trending_up, tr('expense_forecast'), () => const ForecastScreen(), analysis),
+    e(17, Icons.show_chart, tr('net_worth_title'), () => const NetWorthScreen(), analysis),
+    e(2, Icons.account_balance_wallet_outlined, tr('accounts'), () => const AccountManagementScreen(), data),
+    // (The transactions a deleted category left behind are in it.)
+    e(1, Icons.category_outlined, loc('دسته‌بندی‌ها'), () => const CategoryManagementScreen(), data),
+    e(6, Icons.backup_outlined, tr('backup_restore_title'), () => const BackupRestoreScreen(), data),
     e(3, Icons.settings_outlined, tr('settings'), () => const SettingsScreen()),
     if (Entitlements.isTrial) e(24, Icons.workspace_premium_outlined, loc('نسخه‌ی کامل'), () => const PremiumScreen()),
   ];
 }
 
-List<Widget> _menuTiles(List<AppMenuEntry> entries, int selected, void Function(AppMenuEntry) onTap) {
-  final tiles = <Widget>[];
+/// The menu as it is shown: entries on their own, and groups with their
+/// entries.
+List<({MenuGroup? group, List<AppMenuEntry> entries})> menuBlocks(List<AppMenuEntry> entries) {
+  final blocks = <({MenuGroup? group, List<AppMenuEntry> entries})>[];
   for (final m in entries) {
-    if (m.section != null) {
-      tiles
-        ..add(const Divider(height: 1))
-        ..add(Padding(
-          padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
-          child: Text(m.section!, style: TextStyle(fontSize: 12, color: Colors.grey.shade600, fontWeight: FontWeight.w600)),
-        ));
+    if (blocks.isNotEmpty && blocks.last.group == m.group) {
+      blocks.last.entries.add(m);
+    } else {
+      blocks.add((group: m.group, entries: [m]));
     }
-    tiles.add(ListTile(
-      leading: Icon(m.icon),
-      title: Text(m.label),
-      trailing: m.premium ? const PremiumBadge() : null,
-      selected: selected == m.index,
-      dense: defaultTargetPlatform == TargetPlatform.windows,
-      onTap: () => onTap(m),
-    ));
+  }
+  return blocks;
+}
+
+/// The group menu entry [index] is in, if any.
+MenuGroup? menuGroupOf(int index) => appMenuEntries().where((m) => m.index == index).firstOrNull?.group;
+
+/// The phone's menu: the entries on their own, and each group's header with
+/// its entries under it while it is open.
+List<Widget> _menuTiles(
+  List<AppMenuEntry> entries,
+  int selected,
+  void Function(AppMenuEntry) onTap, {
+  required Set<MenuGroup> open,
+  required void Function(MenuGroup) toggle,
+}) {
+  final dense = defaultTargetPlatform == TargetPlatform.windows;
+  Widget tile(AppMenuEntry m, {bool inGroup = false}) => ListTile(
+        leading: Icon(m.icon),
+        title: Text(m.label),
+        trailing: m.premium ? const PremiumBadge() : null,
+        selected: selected == m.index,
+        dense: dense,
+        // A group's entries a little in from its header.
+        contentPadding: inGroup ? const EdgeInsetsDirectional.only(start: 32, end: 16) : null,
+        onTap: () => onTap(m),
+      );
+  final tiles = <Widget>[];
+  for (final b in menuBlocks(entries)) {
+    final group = b.group;
+    if (group == null) {
+      // Settings (and the trial's full version) apart, below the groups.
+      if (tiles.isNotEmpty) tiles.add(const Divider(height: 1));
+      tiles.addAll(b.entries.map(tile));
+      continue;
+    }
+    final isOpen = open.contains(group);
+    tiles
+      ..add(const Divider(height: 1))
+      ..add(MenuGroupHeader(group: group, open: isOpen, count: b.entries.length, dense: dense, onTap: () => toggle(group)));
+    if (isOpen) tiles.addAll(b.entries.map((m) => tile(m, inGroup: true)));
   }
   return tiles;
+}
+
+/// A menu group's header: its name (with how many entries it has while
+/// folded), and a tap opens or folds it.
+class MenuGroupHeader extends StatelessWidget {
+  const MenuGroupHeader({required this.group, required this.open, required this.count, required this.onTap, this.dense = false, super.key});
+
+  final MenuGroup group;
+  final bool open;
+  final int count;
+  final VoidCallback onTap;
+  final bool dense;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Semantics(
+      expanded: open,
+      child: ListTile(
+        visualDensity: dense ? VisualDensity.compact : null,
+        shape: dense ? RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)) : null,
+        leading: Icon(group.icon, size: dense ? 20 : null),
+        title: Text.rich(
+          TextSpan(
+            text: group.label,
+            children: [
+              if (!open)
+                TextSpan(
+                  text: '  (${persianDigits('$count')})',
+                  style: TextStyle(fontSize: 12, fontWeight: FontWeight.w400, color: scheme.onSurfaceVariant),
+                ),
+            ],
+          ),
+          style: TextStyle(fontWeight: FontWeight.w700, fontSize: dense ? 13.5 : null),
+        ),
+        trailing: Icon(open ? Icons.expand_less : Icons.expand_more, color: scheme.onSurfaceVariant, size: dense ? 20 : null),
+        dense: dense,
+        onTap: onTap,
+      ),
+    );
+  }
 }
 
 /// The computer's permanent side menu is shown (instead of a slide-out
@@ -4851,6 +4946,15 @@ bool desktopSideMenu(BuildContext context) =>
 /// Which side-menu entry is current on a computer.
 final desktopMenuIndex = ValueNotifier<int>(0);
 
+/// The side menu's groups folded on a computer (none at first).
+final desktopFoldedMenuGroups = ValueNotifier<Set<MenuGroup>>(const {});
+
+void toggleDesktopMenuGroup(MenuGroup g) {
+  final folded = {...desktopFoldedMenuGroups.value};
+  if (!folded.remove(g)) folded.add(g);
+  desktopFoldedMenuGroups.value = folded;
+}
+
 /// Back on Home (Esc or the back arrow): Home is the current menu entry again.
 class _DesktopMenuObserver extends NavigatorObserver {
   @override
@@ -4859,7 +4963,7 @@ class _DesktopMenuObserver extends NavigatorObserver {
   }
 }
 
-class AppDrawer extends StatelessWidget {
+class AppDrawer extends StatefulWidget {
   final int currentIndex;
   const AppDrawer({required this.currentIndex, super.key});
 
@@ -4869,7 +4973,27 @@ class AppDrawer extends StatelessWidget {
       desktopSideMenu(context) ? null : AppDrawer(currentIndex: currentIndex);
 
   @override
+  State<AppDrawer> createState() => _AppDrawerState();
+}
+
+class _AppDrawerState extends State<AppDrawer> {
+  // The group of the page the menu belongs to starts open; the others stay
+  // folded until tapped (and stay as they are while a page opened from the
+  // menu is on top of it).
+  late final Set<MenuGroup> _open = {...[menuGroupOf(widget.currentIndex)].nonNulls};
+
+  void _toggle(MenuGroup g) => setState(() => _open.contains(g) ? _open.remove(g) : _open.add(g));
+
+  @override
+  void didUpdateWidget(AppDrawer old) {
+    super.didUpdateWidget(old);
+    final g = menuGroupOf(widget.currentIndex);
+    if (widget.currentIndex != old.currentIndex && g != null) _open.add(g);
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final currentIndex = widget.currentIndex;
     return Drawer(
       child: SafeArea(
         child: Column(
@@ -4900,7 +5024,7 @@ class AppDrawer extends StatelessWidget {
                 ),
               ),
             ),
-            ..._menuTiles(appMenuEntries(), currentIndex, (m) {
+            ..._menuTiles(appMenuEntries(), currentIndex, open: _open, toggle: _toggle, (m) {
               if (currentIndex == m.index) {
                 Navigator.pop(context); // close the menu
                 return;
@@ -4939,23 +5063,36 @@ class AppDrawer extends StatelessWidget {
 Future<void> Function()? homeNewTransaction;
 void Function()? homeRefresh;
 
-/// Ctrl+<digit> on a computer opens these menu entries (index in the menu).
+/// Ctrl+<digit> on a computer opens these menu entries (index in the menu,
+/// or a [menuAlias]).
 const desktopShortcutDigits = <int, int>{1: 0, 2: 12, 3: 8, 4: 10, 5: 7, 6: 14, 7: 2};
 
-/// Shows menu entry [index] next to the side menu (Home stays underneath).
+/// Pages that were menu entries of their own and are now a tab of another
+/// entry: the month's calendar (10) is the second tab of Upcoming payments
+/// (8). (Ctrl+4 still opens it.)
+({int index, String label, Widget Function() page})? menuAlias(int index) => switch (index) {
+      10 => (index: 8, label: loc('تقویم ماه'), page: () => const UpcomingHubScreen(initialTab: 1)),
+      _ => null,
+    };
+
+/// Shows menu entry [index] (or a [menuAlias]) next to the side menu (Home
+/// stays underneath).
 void desktopOpen(int index) {
   final nav = rootNavigatorKey.currentState;
   if (nav == null || appLocked.value) return;
-  final entry = appMenuEntries().where((m) => m.index == index).firstOrNull;
+  final alias = menuAlias(index);
+  final entry = appMenuEntries().where((m) => m.index == (alias?.index ?? index)).firstOrNull;
   if (entry == null) return;
   nav.popUntil((route) => route.isFirst);
-  if (index != 0) {
+  if (entry.index != 0) {
+    // (In the trial version, once it's over, what the full version has.)
+    final locked = entry.premium && !Entitlements.premium;
     nav.push(MaterialPageRoute(
-      builder: (_) => entry.builder(),
-      settings: RouteSettings(name: desktopWideScreens.contains(index) ? desktopWideRoute : null),
+      builder: (_) => alias == null || locked ? entry.builder() : alias.page(),
+      settings: RouteSettings(name: desktopWideScreens.contains(entry.index) ? desktopWideRoute : null),
     ));
   }
-  desktopMenuIndex.value = index; // after the pops, which reset it to Home
+  desktopMenuIndex.value = entry.index; // after the pops, which reset it to Home
 }
 
 Future<void> desktopNewTransaction() async {
@@ -4985,7 +5122,7 @@ Map<ShortcutActivator, VoidCallback> desktopShortcuts() => {
 void showDesktopShortcuts() {
   final context = rootNavigatorKey.currentState?.overlay?.context;
   if (context == null) return;
-  String name(int index) => appMenuEntries().firstWhere((m) => m.index == index).label;
+  String name(int index) => menuAlias(index)?.label ?? appMenuEntries().firstWhere((m) => m.index == index).label;
   final rows = <(String, String)>[
     ('Ctrl+N', tr('new_transaction')),
     ('Ctrl+F', loc('جستجو در همه‌ی تراکنش‌ها')),
@@ -5122,38 +5259,52 @@ class DesktopSideMenu extends StatelessWidget {
             Expanded(
               child: ValueListenableBuilder<int>(
                 valueListenable: desktopMenuIndex,
-                builder: (context, selected, _) => ListView(
-                  padding: const EdgeInsets.only(bottom: 8),
-                  children: [
-                    // Home is the button above.
-                    for (final m in appMenuEntries().where((m) => m.index != 0)) ...[
-                      if (m.section != null)
-                        Padding(
-                          padding: const EdgeInsets.fromLTRB(20, 14, 20, 4),
-                          child: Text(m.section!,
-                              style: TextStyle(fontSize: 11.5, color: scheme.onSurfaceVariant, fontWeight: FontWeight.w600)),
-                        ),
-                      Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 1),
-                        child: ListTile(
-                          dense: true,
-                          visualDensity: VisualDensity.compact,
-                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-                          selected: selected == m.index,
-                          selectedTileColor: scheme.secondaryContainer,
-                          selectedColor: scheme.onSecondaryContainer,
-                          leading: Icon(m.icon, size: 20),
-                          title: Text(m.label, style: const TextStyle(fontSize: 13.5)),
-                          trailing: digitOf[m.index] == null
-                              ? null
-                              : Text('Ctrl+${digitOf[m.index]}',
-                                  textDirection: TextDirection.ltr,
-                                  style: TextStyle(fontSize: 10.5, color: scheme.outline)),
-                          onTap: () => desktopOpen(m.index),
-                        ),
-                      ),
+                builder: (context, selected, _) => ValueListenableBuilder<Set<MenuGroup>>(
+                  valueListenable: desktopFoldedMenuGroups,
+                  builder: (context, folded, _) => ListView(
+                    padding: const EdgeInsets.only(bottom: 8),
+                    children: [
+                      // Home is the button above; the groups start open (there
+                      // is room), each folds with a tap on its name.
+                      for (final b in menuBlocks(appMenuEntries().where((m) => m.index != 0).toList())) ...[
+                        if (b.group case final g?)
+                          Padding(
+                            padding: const EdgeInsets.fromLTRB(8, 6, 8, 1),
+                            child: MenuGroupHeader(
+                              group: g,
+                              open: !folded.contains(g),
+                              count: b.entries.length,
+                              dense: true,
+                              onTap: () => toggleDesktopMenuGroup(g),
+                            ),
+                          )
+                        else
+                          const Divider(height: 13, indent: 16, endIndent: 16),
+                        if (b.group == null || !folded.contains(b.group))
+                          for (final m in b.entries)
+                            Padding(
+                              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 1),
+                              child: ListTile(
+                                dense: true,
+                                visualDensity: VisualDensity.compact,
+                                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                                contentPadding: b.group == null ? null : const EdgeInsetsDirectional.only(start: 28, end: 16),
+                                selected: selected == m.index,
+                                selectedTileColor: scheme.secondaryContainer,
+                                selectedColor: scheme.onSecondaryContainer,
+                                leading: Icon(m.icon, size: 20),
+                                title: Text(m.label, style: const TextStyle(fontSize: 13.5)),
+                                trailing: digitOf[m.index] == null
+                                    ? null
+                                    : Text('Ctrl+${digitOf[m.index]}',
+                                        textDirection: TextDirection.ltr,
+                                        style: TextStyle(fontSize: 10.5, color: scheme.outline)),
+                                onTap: () => desktopOpen(m.index),
+                              ),
+                            ),
+                      ],
                     ],
-                  ],
+                  ),
                 ),
               ),
             ),
@@ -7930,7 +8081,6 @@ class _HomeScreenState extends State<HomeScreen> with RouteAware, SingleTickerPr
   List<Account> accounts = [];
   bool loading = true;
   String? dashboardAccountFilter;
-  final Map<String, bool> _monthShowNotDue = {}; // "y-m" -> true shows the not-yet-due list instead of the due one
   int shoppingPending = 0; // items not yet ticked off across all shopping lists
   int confirmedDuplicates = 0; // likely double-entered confirmed transactions
   int? _backupOverdue; // the trial version, once it's over: days since the last backup
@@ -8831,17 +8981,6 @@ class _HomeScreenState extends State<HomeScreen> with RouteAware, SingleTickerPr
     await _handleEditorResult(result);
   }
 
-  /// Same post-processing as [_openEditor], but always opens the editor
-  /// directly (skipping the read-only detail screen) - used for the
-  /// swipe-to-edit shortcut, which already signals "edit" visually.
-  Future<void> _openEditorDirect(Transaction existing) async {
-    final result = await Navigator.push<Object>(
-      context,
-      MaterialPageRoute(builder: (_) => TransactionEditor(categories: categories, accounts: accounts, existing: existing)),
-    );
-    await _handleEditorResult(result);
-  }
-
   Future<void> _handleEditorResult(Object? result) async {
     if (result == null) return;
     // A new category/subcategory may have been created inside the editor;
@@ -8891,14 +9030,6 @@ class _HomeScreenState extends State<HomeScreen> with RouteAware, SingleTickerPr
     _stopDraftHint();
     await Navigator.push(context, MaterialPageRoute(builder: (_) => const DraftsScreen()));
     await _load();
-  }
-
-  Future<void> _delete(Transaction t) async {
-    await NotificationService.instance.cancelForTransaction(t.id);
-    final removed = await Store.deleteTransaction(t.id);
-    await _reloadTx();
-    if (mounted) setState(() {});
-    _showUndoSnackbar(removed);
   }
 
   @override
@@ -9125,6 +9256,8 @@ class _HomeScreenState extends State<HomeScreen> with RouteAware, SingleTickerPr
             ),
             const SizedBox(height: 12),
             ..._attentionRows(ChartColors.of(context)),
+        ];
+        final more = <Widget>[
             // The coming week, this month's budget, savings goals and the
             // spending trend - each card opens its own page.
             if (_txAll.isNotEmpty) _dashboardTiles(context),
@@ -9192,101 +9325,9 @@ class _HomeScreenState extends State<HomeScreen> with RouteAware, SingleTickerPr
               ),
             ],
         ];
-        final transactions = <Widget>[
-            const SizedBox(height: 16),
-            Text(tr('transactions'), style: Theme.of(context).textTheme.titleLarge),
-            const SizedBox(height: 8),
-            if (tx.isEmpty)
-              Padding(
-                padding: const EdgeInsets.symmetric(vertical: 32),
-                child: Center(child: Text(loc('هنوز تراکنشی ثبت نشده. با دکمه + شروع کنید.'))),
-              )
-            else ...[
-              () {
-                final today = DateTime.now();
-                final todayMidnight = DateTime(today.year, today.month, today.day);
-                // Months follow the calendar chosen in settings (Jalali or
-                // Gregorian) and are worked out from today's date on every
-                // build, so the tabs move on as soon as a new month starts.
-                String keyOf(DateTime d) {
-                  final start = calendarMonthOf(d).start;
-                  return '${start.year}-${start.month}-${start.day}';
-                }
-
-                final prevMonth = calendarMonthOf(todayMidnight, -1);
-                final thisMonth = calendarMonthOf(todayMidnight);
-                final nextMonth = calendarMonthOf(todayMidnight, 1);
-
-                // All not-yet-due entries (real future-dated transactions,
-                // plus projected occurrences of recurring transactions),
-                // grouped by the month they actually fall in.
-                final futureByMonth = _memoized<Map<String, List<TxOccurrence>>>('future|$_dayKey|${currentCalendarSystem.value.name}', () {
-                  final map = <String, List<TxOccurrence>>{};
-                  for (final e in occurrencesWithRecurringProjections(tx, horizonDays: 75)) {
-                    if (!e.date.isAfter(todayMidnight)) continue;
-                    (map[keyOf(e.date)] ??= []).add(e);
-                  }
-                  for (final list in map.values) {
-                    list.sort((a, b) => a.date.compareTo(b.date));
-                  }
-                  return map;
-                });
-
-                // Already-due transactions of this month and last month
-                // (tx is sorted by date descending).
-                final dueByMonth = <String, List<TxOccurrence>>{};
-                for (final t in tx) {
-                  if (t.date.isAfter(todayMidnight) || t.date.isBefore(prevMonth.start)) continue;
-                  (dueByMonth[keyOf(t.date)] ??= []).add((date: t.date, t: t, isReal: true));
-                }
-                // Recurring payments that fell due (today included) show on
-                // their own day like any other due transaction.
-                for (final e in _dueRecurring) {
-                  if (e.date.isBefore(prevMonth.start)) continue;
-                  (dueByMonth[keyOf(e.date)] ??= []).add(e);
-                }
-                for (final list in dueByMonth.values) {
-                  list.sort((a, b) => b.date.compareTo(a.date));
-                }
-
-                String title(CalendarMonth m) => '${m.name} ${m.yearText}';
-                final nextKey = keyOf(nextMonth.start);
-                final thisKey = keyOf(thisMonth.start);
-                final prevKey = keyOf(prevMonth.start);
-
-                return Column(
-                  children: [
-                    if ((futureByMonth[nextKey] ?? []).isNotEmpty)
-                      _monthTabSection(
-                        monthKey: nextKey,
-                        title: title(nextMonth),
-                        dimTitle: true,
-                        initiallyExpanded: false,
-                        dueTx: const [],
-                        notDueEntries: futureByMonth[nextKey]!,
-                      ),
-                    _monthTabSection(
-                      monthKey: thisKey,
-                      title: title(thisMonth),
-                      initiallyExpanded: true,
-                      dueTx: dueByMonth[thisKey] ?? const [],
-                      notDueEntries: futureByMonth[thisKey] ?? const [],
-                    ),
-                    if ((dueByMonth[prevKey] ?? []).isNotEmpty)
-                      _monthTabSection(
-                        monthKey: prevKey,
-                        title: title(prevMonth),
-                        initiallyExpanded: false,
-                        dueTx: dueByMonth[prevKey]!,
-                        notDueEntries: const [],
-                      ),
-                  ],
-                );
-              }(),
-            ],
-        ];
-        // A wide computer window: the overview and this month's
-        // transactions side by side, each scrolling on its own.
+        // A wide computer window: the balances and what wants a look on
+        // one side, the cards and charts on the other, each scrolling on its
+        // own.
         if (desktopSideMenu(context) && MediaQuery.sizeOf(context).width >= 1180) {
           return Row(
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -9302,8 +9343,8 @@ class _HomeScreenState extends State<HomeScreen> with RouteAware, SingleTickerPr
                 flex: 6,
                 child: ListView(
                   controller: _homeScroll,
-                  padding: const EdgeInsetsDirectional.fromSTEB(12, 4, 24, 24),
-                  children: transactions,
+                  padding: const EdgeInsetsDirectional.fromSTEB(12, 16, 24, 24),
+                  children: more,
                 ),
               ),
             ],
@@ -9317,7 +9358,7 @@ class _HomeScreenState extends State<HomeScreen> with RouteAware, SingleTickerPr
             children: [
               ...filter,
               ...overview,
-              ...transactions,
+              ...more,
               // Room for the two buttons at the bottom.
               const SizedBox(height: 150),
             ],
@@ -9350,223 +9391,6 @@ class _HomeScreenState extends State<HomeScreen> with RouteAware, SingleTickerPr
               ],
             ),
     ),
-    );
-  }
-
-  Widget _monthTabSection({
-    required String monthKey,
-    required String title,
-    required List<TxOccurrence> dueTx,
-    required List<TxOccurrence> notDueEntries,
-    required bool initiallyExpanded,
-    bool dimTitle = false,
-  }) {
-    final showingNotDue = _monthShowNotDue[monthKey] ?? false;
-    return Theme(
-      data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
-      child: ExpansionTile(
-        // Keyed by month so a new month gets a fresh tile (its own
-        // expanded state) instead of inheriting the previous one's.
-        key: PageStorageKey('month-$monthKey'),
-        initiallyExpanded: initiallyExpanded,
-        tilePadding: EdgeInsets.zero,
-        title: Text(
-          title,
-          style: dimTitle
-              ? TextStyle(color: Colors.grey.shade600, fontWeight: FontWeight.w500)
-              : Theme.of(context).textTheme.titleMedium,
-        ),
-        children: [
-          Padding(
-            padding: const EdgeInsets.only(bottom: 8),
-            child: Row(
-              children: [
-                Expanded(
-                  child: OutlinedButton(
-                    style: OutlinedButton.styleFrom(
-                      backgroundColor: !showingNotDue ? Theme.of(context).colorScheme.primaryContainer : null,
-                      padding: const EdgeInsets.symmetric(vertical: 8),
-                    ),
-                    onPressed: () => setState(() => _monthShowNotDue[monthKey] = false),
-                    child: Text(ltr(persianDigits(locf('سررسید شده ({0})', [(dueTx.length)]))), style: const TextStyle(fontSize: 12)),
-                  ),
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: OutlinedButton(
-                    style: OutlinedButton.styleFrom(
-                      backgroundColor: showingNotDue ? Theme.of(context).colorScheme.primaryContainer : null,
-                      padding: const EdgeInsets.symmetric(vertical: 8),
-                    ),
-                    onPressed: () => setState(() => _monthShowNotDue[monthKey] = true),
-                    child: Text(ltr(persianDigits(locf('سررسیدنشده ({0})', [(notDueEntries.length)]))), style: const TextStyle(fontSize: 12)),
-                  ),
-                ),
-              ],
-            ),
-          ),
-          if (!showingNotDue)
-            if (dueTx.isEmpty)
-              Padding(
-                padding: const EdgeInsets.symmetric(vertical: 12),
-                child: Text(loc('تراکنش سررسیدشده‌ای نیست.'), style: const TextStyle(color: Colors.grey, fontSize: 12)),
-              )
-            else
-              ...dueTx.map((e) => e.isReal
-                  ? _buildTxTile(e.t)
-                  : _buildTxTile(e.t, projected: true, recurringDue: true, displayDate: e.date))
-          else if (notDueEntries.isEmpty)
-            Padding(
-              padding: const EdgeInsets.symmetric(vertical: 12),
-              child: Text(loc('تراکنش سررسیدنشده‌ای نیست.'), style: const TextStyle(color: Colors.grey, fontSize: 12)),
-            )
-          else
-            ...notDueEntries.map((e) => _buildTxTile(e.t, dimmed: true, projected: !e.isReal, displayDate: e.date)),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildTxTile(Transaction t, {bool dimmed = false, bool projected = false, bool recurringDue = false, DateTime? displayDate}) {
-    final opacity = dimmed ? 0.55 : 1.0;
-    if (desktopSideMenu(context)) return _desktopTxRow(t, dimmed: dimmed, projected: projected, recurringDue: recurringDue, displayDate: displayDate);
-    final tile = Card(
-      child: ListTile(
-        leading: CircleAvatar(
-          backgroundColor: t.type == TxType.income ? Colors.green.shade100 : Colors.red.shade100,
-          child: Icon(
-            iconForCategory(
-              categories.where((c) => c.id == t.categoryId).isEmpty
-                  ? Category(id: t.categoryId, name: '', type: t.type)
-                  : categories.firstWhere((c) => c.id == t.categoryId),
-              categories,
-            ),
-            color: t.type == TxType.income ? Colors.green.shade800 : Colors.red.shade800,
-          ),
-        ),
-        title: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              '${categoryName(t.categoryId)} • ${formatDate(displayDate ?? t.date)}${txExtraDetail(t)}'
-              '${projected && !recurringDue ? ' • ${loc('سررسیدنشده')}' : (t.isRecurring ? ' • ${loc('تکرارشونده')}' : '')}'
-              '${t.draft ? ' • ${loc('پیش‌نویس')}' : ''}',
-              style: TextStyle(fontSize: 10, color: Colors.grey.shade600),
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-            ),
-            const SizedBox(height: 1),
-            Text(
-              txMainTitle(t, categoryName(t.categoryId)),
-              style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w500),
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-            ),
-            if (t.isRecurring) installmentLine(t, displayDate ?? t.date),
-          ],
-        ),
-        trailing: Text(
-          ltr(t.type == TxType.income ? '+' : '-') + formatMoney(t.amount, currencyOf(t.accountId)),
-          style: TextStyle(
-            fontWeight: FontWeight.bold,
-            color: t.type == TxType.income ? Colors.green.shade700 : Colors.red.shade700,
-          ),
-        ),
-        onTap: () => _openEditor(existing: t),
-      ),
-    );
-    if (projected) {
-      // A projected occurrence isn't its own stored transaction, so it
-      // can't be edited/deleted directly - tapping opens the underlying
-      // recurring transaction instead, and swipe actions are disabled.
-      return Opacity(opacity: opacity, child: tile);
-    }
-    return Opacity(
-      opacity: opacity,
-      child: Dismissible(
-        key: ValueKey(t.id),
-        direction: DismissDirection.horizontal,
-        background: Container(
-          alignment: Alignment.centerRight,
-          padding: const EdgeInsets.symmetric(horizontal: 20),
-          color: Colors.blue.shade400,
-          child: const Icon(Icons.edit, color: Colors.white),
-        ),
-        secondaryBackground: Container(
-          alignment: Alignment.centerLeft,
-          padding: const EdgeInsets.symmetric(horizontal: 20),
-          color: Colors.red.shade400,
-          child: const Icon(Icons.delete, color: Colors.white),
-        ),
-        confirmDismiss: (direction) async {
-          if (direction == DismissDirection.startToEnd) {
-            await _openEditorDirect(t);
-            return false;
-          }
-          return await showDialog<bool>(
-                context: context,
-                builder: (ctx) => AlertDialog(
-                  title: Text(loc('حذف تراکنش')),
-                  content: Text(loc('این تراکنش حذف شود؟')),
-                  actions: [
-                    TextButton(onPressed: () => Navigator.pop(ctx, false), child: Text(tr('cancel'))),
-                    FilledButton(onPressed: () => Navigator.pop(ctx, true), child: Text(tr('delete'))),
-                  ],
-                ),
-              ) ??
-              false;
-        },
-        onDismissed: (_) => _delete(t),
-        child: tile,
-      ),
-    );
-  }
-
-  /// A transaction as a table line on a computer; a right click offers
-  /// edit and delete (what a swipe does on the phone).
-  Widget _desktopTxRow(Transaction t, {bool dimmed = false, bool projected = false, bool recurringDue = false, DateTime? displayDate}) {
-    final cat = categories.where((c) => c.id == t.categoryId).firstOrNull;
-    final row = DesktopTxRow(
-      t: t,
-      date: displayDate ?? t.date,
-      category: categoryName(t.categoryId),
-      icon: iconForCategory(cat ?? Category(id: t.categoryId, name: '', type: t.type), categories),
-      account: accounts.where((a) => a.id == t.accountId).firstOrNull?.name ?? '',
-      currency: currencyOf(t.accountId),
-      showAccount: false,
-      dimmed: dimmed,
-      badge: projected && !recurringDue ? loc('سررسیدنشده') : null,
-      onTap: () => _openEditor(existing: t),
-    );
-    if (projected) return row;
-    return GestureDetector(
-      onSecondaryTapDown: (d) async {
-        final choice = await showMenu<String>(
-          context: context,
-          position: RelativeRect.fromLTRB(d.globalPosition.dx, d.globalPosition.dy, d.globalPosition.dx, d.globalPosition.dy),
-          items: [
-            PopupMenuItem(value: 'edit', child: ListTile(dense: true, leading: const Icon(Icons.edit_outlined), title: Text(tr('edit')))),
-            PopupMenuItem(value: 'delete', child: ListTile(dense: true, leading: Icon(Icons.delete_outline, color: Colors.red.shade400), title: Text(tr('delete')))),
-          ],
-        );
-        if (!mounted) return;
-        if (choice == 'edit') await _openEditorDirect(t);
-        if (choice == 'delete') {
-          final ok = await showDialog<bool>(
-            context: context,
-            builder: (ctx) => AlertDialog(
-              title: Text(loc('حذف تراکنش')),
-              content: Text(loc('این تراکنش حذف شود؟')),
-              actions: [
-                TextButton(onPressed: () => Navigator.pop(ctx, false), child: Text(tr('cancel'))),
-                FilledButton(onPressed: () => Navigator.pop(ctx, true), child: Text(tr('delete'))),
-              ],
-            ),
-          );
-          if (ok == true) await _delete(t);
-        }
-      },
-      child: row,
     );
   }
 
@@ -10303,7 +10127,7 @@ class _DraftsScreenState extends State<DraftsScreen> {
       initialIndex: widget.initialTab,
       child: Scaffold(
         appBar: AppBar(
-          title: Text(tr('drafts')),
+          title: Text(loc('پیش‌نویس‌ها و تکراری‌ها')),
           actions: [
             IconButton(
               icon: const Icon(Icons.list_alt),
@@ -10337,7 +10161,7 @@ class _DraftsScreenState extends State<DraftsScreen> {
                     child: Padding(
                       padding: const EdgeInsets.all(24),
                       child: Text(
-                        loc('تراکنشی از صورتحساب بانک منتظر بررسی نیست.\nاز منوی «بارگذاری صورتحساب بانکی» فایل CSV یا PDF را وارد کن.'),
+                        loc('تراکنشی از صورتحساب بانک منتظر بررسی نیست.\nاز منو، «تراکنش‌ها › بارگذاری صورتحساب بانکی» فایل CSV یا PDF را وارد کن.'),
                         textAlign: TextAlign.center,
                       ),
                     ),
@@ -11407,7 +11231,10 @@ class _RecurringTransactionsScreenState extends State<RecurringTransactionsScree
 // ============================== Upcoming payments ==============================
 
 class UpcomingPaymentsScreen extends StatefulWidget {
-  const UpcomingPaymentsScreen({super.key});
+  const UpcomingPaymentsScreen({this.tabs, super.key});
+
+  /// As a tab of Upcoming payments ([UpcomingHubScreen]).
+  final PageTabs? tabs;
   @override
   State<UpcomingPaymentsScreen> createState() => _UpcomingPaymentsScreenState();
 }
@@ -11546,7 +11373,7 @@ class _UpcomingPaymentsScreenState extends State<UpcomingPaymentsScreen> {
 
   @override
   Widget build(BuildContext context) {
-    if (loading) return const Scaffold(body: Center(child: CircularProgressIndicator()));
+    if (loading) return loadingPage(widget.tabs);
     final now = DateTime.now();
     final today = DateTime(now.year, now.month, now.day);
     final selectedRange = _rangeFor(range, today);
@@ -11618,8 +11445,9 @@ class _UpcomingPaymentsScreenState extends State<UpcomingPaymentsScreen> {
         : loc('ماه دلخواه');
 
     return Scaffold(
-      appBar: AppBar(
-        title: Text(tr('upcoming_payments')),
+      appBar: tabbedAppBar(
+        widget.tabs,
+        tr('upcoming_payments'),
         actions: [
           IconButton(
             icon: Icon(showChart ? Icons.bar_chart : Icons.bar_chart_outlined),
@@ -11922,6 +11750,14 @@ class _UpcomingPaymentsScreenState extends State<UpcomingPaymentsScreen> {
 
 // ============================== Affected-by-deletion transactions ==============================
 
+/// Whether [t] is without a category, or was moved when its category was
+/// deleted (the note says so, in the app's language at the time).
+bool leftByDeletedCategory(Transaction t) {
+  if (t.categoryId == '_uncategorized_') return true;
+  final n = t.note.toLowerCase();
+  return n.contains('دسته‌بندی قبلی:') || n.contains('previous category:') || n.contains('vorherige kategorie:');
+}
+
 class AffectedTransactionsScreen extends StatefulWidget {
   const AffectedTransactionsScreen({super.key});
   @override
@@ -11941,15 +11777,7 @@ class _AffectedTransactionsScreenState extends State<AffectedTransactionsScreen>
   }
 
   Future<void> _load() async {
-    final all = await Store.loadTransactions();
-    // The note is written in the app language at the time of the deletion.
-    bool movedByDelete(String note) {
-      final n = note.toLowerCase();
-      return n.contains('دسته‌بندی قبلی:') || n.contains('previous category:') || n.contains('vorherige kategorie:');
-    }
-
-    tx = all.where((t) => t.categoryId == '_uncategorized_' || movedByDelete(t.note)).toList()
-      ..sort((a, b) => b.date.compareTo(a.date));
+    tx = (await Store.loadTransactions()).where(leftByDeletedCategory).toList()..sort((a, b) => b.date.compareTo(a.date));
     categories = await Store.loadCategories();
     accounts = await Store.loadAccounts();
     setState(() => loading = false);
@@ -12186,11 +12014,39 @@ Future<String> _buildExcelFile() async {
 /// in Settings, or any range of days.
 enum _ReportPeriod { month, quarter, year, custom }
 
+/// A month's place in time (year * 12 + month - 1), in the calendar chosen
+/// in Settings.
+int calendarMonthIndex(DateTime d) {
+  if (currentCalendarSystem.value == CalendarSystem.jalali) {
+    final j = gregorianToJalali(d.year, d.month, d.day);
+    return j[0] * 12 + j[1] - 1;
+  }
+  return d.year * 12 + d.month - 1;
+}
+
+/// The first month of period [kind] [k] steps from the current one, in
+/// months from this one, and how many months it has. Quarters and years
+/// follow the calendar chosen in Settings (a Jalali quarter is a season,
+/// starting with Farvardin, Tir, Mehr or Dey).
+(int first, int months) _periodSpan(_ReportPeriod kind, int k) {
+  final monthNo = calendarMonthIndex(DateTime.now()) % 12; // 0-11
+  return switch (kind) {
+    _ReportPeriod.month => (k, 1),
+    _ReportPeriod.quarter => (-(monthNo % 3) + 3 * k, 3),
+    _ReportPeriod.year => (-monthNo + 12 * k, 12),
+    _ReportPeriod.custom => (0, 0),
+  };
+}
+
 // ============================== Item search (warranty/returns lookup) ==============================
 
 // ============================== All transactions (search/filter/sort) ==============================
 
 enum _TxSortMode { dateDesc, dateAsc, createdDesc, createdAsc, amountDesc, amountAsc }
+
+/// The days the list of all transactions is limited to: the common ones,
+/// or any month or range of days.
+enum _TxPeriod { all, thisMonth, lastMonth, lastThreeMonths, thisYear, month, range }
 
 // ============================== Transfer between accounts ==============================
 
@@ -12199,7 +12055,10 @@ enum _TxSortMode { dateDesc, dateAsc, createdDesc, createdAsc, amountDesc, amoun
 // ============================== Savings/investment suggestion ==============================
 
 class SavingsSuggestionScreen extends StatefulWidget {
-  const SavingsSuggestionScreen({super.key});
+  const SavingsSuggestionScreen({this.tabs, super.key});
+
+  /// As a tab of Savings ([SavingsHubScreen]).
+  final PageTabs? tabs;
   @override
   State<SavingsSuggestionScreen> createState() => _SavingsSuggestionScreenState();
 }
@@ -12304,7 +12163,7 @@ class _SavingsSuggestionScreenState extends State<SavingsSuggestionScreen> {
 
   @override
   Widget build(BuildContext context) {
-    if (loading) return const Scaffold(body: Center(child: CircularProgressIndicator()));
+    if (loading) return loadingPage(widget.tabs);
     final colors = ChartColors.of(context);
     final scheme = Theme.of(context).colorScheme;
     final muted = TextStyle(fontSize: 12, color: scheme.onSurfaceVariant);
@@ -12334,7 +12193,7 @@ class _SavingsSuggestionScreenState extends State<SavingsSuggestionScreen> {
         );
 
     return Scaffold(
-      appBar: AppBar(title: Text(tr('savings_suggestion_title'))),
+      appBar: tabbedAppBar(widget.tabs, tr('savings_suggestion_title')),
       body: ListView(
         padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
         children: [
@@ -12743,7 +12602,10 @@ class _NetWorthScreenState extends State<NetWorthScreen> {
 // ============================== Zero-based (YNAB-style) monthly budget ==============================
 
 class ZeroBasedBudgetScreen extends StatefulWidget {
-  const ZeroBasedBudgetScreen({super.key});
+  const ZeroBasedBudgetScreen({this.tabs, super.key});
+
+  /// As a tab of the monthly budget ([BudgetHubScreen]).
+  final PageTabs? tabs;
   @override
   State<ZeroBasedBudgetScreen> createState() => _ZeroBasedBudgetScreenState();
 }
@@ -12831,7 +12693,7 @@ class _ZeroBasedBudgetScreenState extends State<ZeroBasedBudgetScreen> {
 
   @override
   Widget build(BuildContext context) {
-    if (loading) return const Scaffold(body: Center(child: CircularProgressIndicator()));
+    if (loading) return loadingPage(widget.tabs);
     final colors = ChartColors.of(context);
     final scheme = Theme.of(context).colorScheme;
     final muted = TextStyle(fontSize: 12, color: scheme.onSurfaceVariant);
@@ -12884,8 +12746,9 @@ class _ZeroBasedBudgetScreenState extends State<ZeroBasedBudgetScreen> {
         );
 
     return Scaffold(
-      appBar: AppBar(
-        title: Text(tr('zero_based_budget_title')),
+      appBar: tabbedAppBar(
+        widget.tabs,
+        tr('zero_based_budget_title'),
         actions: [
           infoButton(
             context,
@@ -12991,7 +12854,10 @@ class _ZeroBasedBudgetScreenState extends State<ZeroBasedBudgetScreen> {
 }
 
 class BudgetGoalsScreen extends StatefulWidget {
-  const BudgetGoalsScreen({super.key});
+  const BudgetGoalsScreen({this.tabs, super.key});
+
+  /// As a tab of the monthly budget ([BudgetHubScreen]).
+  final PageTabs? tabs;
   @override
   State<BudgetGoalsScreen> createState() => _BudgetGoalsScreenState();
 }
@@ -13061,7 +12927,7 @@ class _BudgetGoalsScreenState extends State<BudgetGoalsScreen> {
 
   @override
   Widget build(BuildContext context) {
-    if (loading) return const Scaffold(body: Center(child: CircularProgressIndicator()));
+    if (loading) return loadingPage(widget.tabs);
     final colors = ChartColors.of(context);
     final scheme = Theme.of(context).colorScheme;
     final muted = TextStyle(fontSize: 12, color: scheme.onSurfaceVariant);
@@ -13089,8 +12955,9 @@ class _BudgetGoalsScreenState extends State<BudgetGoalsScreen> {
     final dayNo = (DateTime.now().difference(month.start).inDays + 1).clamp(1, daysTotal);
 
     return Scaffold(
-      appBar: AppBar(
-        title: Text(tr('budget_goals')),
+      appBar: tabbedAppBar(
+        widget.tabs,
+        tr('budget_goals'),
         actions: [
           infoButton(
             context,
@@ -13215,7 +13082,10 @@ class _BudgetGoalsScreenState extends State<BudgetGoalsScreen> {
 // ============================== Savings goals ==============================
 
 class SavingsGoalsScreen extends StatefulWidget {
-  const SavingsGoalsScreen({super.key});
+  const SavingsGoalsScreen({this.tabs, super.key});
+
+  /// As a tab of Savings ([SavingsHubScreen]).
+  final PageTabs? tabs;
   @override
   State<SavingsGoalsScreen> createState() => _SavingsGoalsScreenState();
 }
@@ -13438,7 +13308,7 @@ class _SavingsGoalsScreenState extends State<SavingsGoalsScreen> {
 
   @override
   Widget build(BuildContext context) {
-    if (loading) return const Scaffold(body: Center(child: CircularProgressIndicator()));
+    if (loading) return loadingPage(widget.tabs);
     final colors = ChartColors.of(context);
     final scheme = Theme.of(context).colorScheme;
     final muted = TextStyle(fontSize: 12, color: scheme.onSurfaceVariant);
@@ -13591,8 +13461,9 @@ class _SavingsGoalsScreenState extends State<SavingsGoalsScreen> {
     }
 
     return Scaffold(
-      appBar: AppBar(
-        title: Text(tr('savings_goals')),
+      appBar: tabbedAppBar(
+        widget.tabs,
+        tr('savings_goals'),
         actions: [
           infoButton(
             context,
@@ -16198,6 +16069,12 @@ class _AllTransactionsScreenState extends State<AllTransactionsScreen> {
   _TxSortMode sort = _TxSortMode.dateDesc;
   Timer? _searchDebounce;
 
+  /// The days shown: a [_TxPeriod]; a month of its own is [pickedMonth]
+  /// months from this one, a range of days [pickedRange].
+  _TxPeriod period = _TxPeriod.all;
+  int pickedMonth = 0;
+  DateTimeRange? pickedRange;
+
   // Every stored transaction plus each already-due occurrence of a
   // recurring one (only its first date is stored, so the later payments
   // used to be missing from this list), and per-entry search text built
@@ -16310,6 +16187,114 @@ class _AllTransactionsScreenState extends State<AllTransactionsScreen> {
       await Store.upsertTransaction(result);
     }
     await _load();
+  }
+
+  /// The days the list shows (null: all of them). Months follow the
+  /// calendar chosen in Settings.
+  DateTimeRange? get _periodRange {
+    final now = DateTime.now();
+    DateTimeRange months(int from, int to) => DateTimeRange(start: calendarMonthOf(now, from).start, end: calendarMonthOf(now, to).end);
+    final monthNo = calendarMonthIndex(now) % 12;
+    return switch (period) {
+      _TxPeriod.all => null,
+      _TxPeriod.thisMonth => months(0, 0),
+      _TxPeriod.lastMonth => months(-1, -1),
+      _TxPeriod.lastThreeMonths => months(-2, 0),
+      _TxPeriod.thisYear => months(-monthNo, 11 - monthNo),
+      _TxPeriod.month => months(pickedMonth, pickedMonth),
+      _TxPeriod.range => pickedRange,
+    };
+  }
+
+  /// Any month, from a grid of the year's months (this one and last month
+  /// are their own chips).
+  Future<void> _pickMonth() async {
+    final thisMonth = calendarMonthIndex(DateTime.now());
+    var oldest = thisMonth;
+    for (final e in entries) {
+      oldest = min(oldest, calendarMonthIndex(e.date));
+    }
+    final shown = switch (period) {
+      _TxPeriod.month => pickedMonth,
+      _TxPeriod.lastMonth => -1,
+      _ => 0,
+    };
+    final picked = await _pickCalendarPeriod(context, _ReportPeriod.month, selected: shown, firstYear: oldest ~/ 12);
+    if (picked == null || !mounted) return;
+    setState(() {
+      period = switch (picked) {
+        0 => _TxPeriod.thisMonth,
+        -1 => _TxPeriod.lastMonth,
+        _ => _TxPeriod.month,
+      };
+      pickedMonth = picked;
+    });
+  }
+
+  /// Any range of days.
+  Future<void> _pickRange() async {
+    final today = DateUtils.dateOnly(DateTime.now());
+    final shown = _periodRange ?? DateTimeRange(start: calendarMonthOf(today).start, end: today);
+    final first = DateTime(2015);
+    final picked = await showAppDateRangePicker(
+      context: context,
+      firstDate: shown.start.isBefore(first) ? shown.start : first,
+      // (Transactions dated ahead too.)
+      lastDate: DateTime(today.year + 5, 12, 31),
+      initialDateRange: shown,
+    );
+    if (picked == null || !mounted) return;
+    setState(() {
+      period = _TxPeriod.range;
+      pickedRange = DateTimeRange(start: DateUtils.dateOnly(picked.start), end: DateUtils.dateOnly(picked.end));
+    });
+  }
+
+  /// The period chips under the search, all in sight: the common periods in
+  /// one tap, any month or range of days from the last two (which then show
+  /// it).
+  Widget _periodChips() {
+    Widget chip(String label, _TxPeriod p, VoidCallback onTap, {IconData? icon}) => Padding(
+          padding: const EdgeInsetsDirectional.only(end: 6),
+          child: ChoiceChip(
+            label: Text(label),
+            avatar: icon == null ? null : Icon(icon, size: 16),
+            selected: period == p,
+            showCheckmark: false,
+            visualDensity: VisualDensity.compact,
+            onSelected: (_) => onTap(),
+          ),
+        );
+    void show(_TxPeriod p) => setState(() => period = p);
+    final month = calendarMonthOf(DateTime.now(), pickedMonth);
+    final range = pickedRange;
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 16),
+      child: Wrap(
+        runSpacing: 2,
+        children: [
+          chip(loc('همه'), _TxPeriod.all, () => show(_TxPeriod.all)),
+          chip(loc('این ماه'), _TxPeriod.thisMonth, () => show(_TxPeriod.thisMonth)),
+          chip(loc('ماه قبل'), _TxPeriod.lastMonth, () => show(_TxPeriod.lastMonth)),
+          chip(loc('۳ ماه اخیر'), _TxPeriod.lastThreeMonths, () => show(_TxPeriod.lastThreeMonths)),
+          chip(loc('امسال'), _TxPeriod.thisYear, () => show(_TxPeriod.thisYear)),
+          chip(
+            period == _TxPeriod.month ? '${month.name} ${month.yearText}' : loc('ماه دلخواه'),
+            _TxPeriod.month,
+            _pickMonth,
+            icon: Icons.calendar_month_outlined,
+          ),
+          chip(
+            period == _TxPeriod.range && range != null
+                ? locf('{0} تا {1}', [formatDate(range.start), formatDate(range.end)])
+                : loc('بازه‌ی دلخواه'),
+            _TxPeriod.range,
+            _pickRange,
+            icon: Icons.date_range_outlined,
+          ),
+        ],
+      ),
+    );
   }
 
   String _sortLabel(_TxSortMode m) => switch (m) {
@@ -16514,8 +16499,13 @@ class _AllTransactionsScreenState extends State<AllTransactionsScreen> {
     if (loading) return const Scaffold(body: Center(child: CircularProgressIndicator()));
     final q = query.trim().toLowerCase();
     final amountQ = q.isEmpty ? null : _amountQuery(q);
+    final range = _periodRange;
     var filtered = entries.where((e) {
       final t = e.t;
+      if (range != null) {
+        final d = DateTime(e.date.year, e.date.month, e.date.day);
+        if (d.isBefore(range.start) || d.isAfter(range.end)) return false;
+      }
       if (typeFilter != null && t.type != typeFilter) return false;
       if (categoryFilter != null && !categoryMatchesFilter(t.categoryId, categoryFilter!, categories)) return false;
       if (accountFilter != null && t.accountId != accountFilter) return false;
@@ -16595,6 +16585,8 @@ class _AllTransactionsScreenState extends State<AllTransactionsScreen> {
             ),
           ),
           const SizedBox(height: 10),
+          _periodChips(),
+          const SizedBox(height: 8),
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 16),
             child: Row(
@@ -17801,6 +17793,150 @@ class AttentionRow extends StatelessWidget {
   }
 }
 
+/// Picks a month, quarter or year ([kind]) of the calendar chosen in Settings
+/// from a grid of them (a year's at a time, back to [firstYear]): its steps
+/// from the current one (0: the current one); [selected] is the one shown
+/// now. Months yet to come can't be picked.
+Future<int?> _pickCalendarPeriod(BuildContext context, _ReportPeriod kind, {required int selected, required int firstYear}) {
+  final thisMonth = calendarMonthIndex(DateTime.now());
+  final (first, _) = _periodSpan(kind, selected);
+  var year = (thisMonth + first) ~/ 12;
+  return showDialog<int>(
+    context: context,
+    builder: (ctx) => StatefulBuilder(builder: (ctx, setLocal) {
+      final scheme = Theme.of(ctx).colorScheme;
+      // One choice: selected (the period shown now) or not, and disabled
+      // when it hasn't begun yet.
+      Widget choice(String label, String? sub, int firstMonth, int offset) {
+        final isSelected = offset == selected;
+        final future = firstMonth > thisMonth;
+        return Material(
+          color: isSelected ? scheme.primaryContainer : scheme.surfaceContainerHighest.withValues(alpha: future ? 0.3 : 1),
+          borderRadius: BorderRadius.circular(12),
+          child: InkWell(
+            borderRadius: BorderRadius.circular(12),
+            onTap: future ? null : () => Navigator.pop(ctx, offset),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 10),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  Text(
+                    label,
+                    textAlign: TextAlign.center,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontWeight: isSelected ? FontWeight.w700 : FontWeight.w500,
+                      color: future ? scheme.onSurface.withValues(alpha: 0.38) : (isSelected ? scheme.onPrimaryContainer : scheme.onSurface),
+                    ),
+                  ),
+                  if (sub != null)
+                    Text(sub,
+                        textAlign: TextAlign.center,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(fontSize: 11, color: scheme.onSurfaceVariant.withValues(alpha: future ? 0.38 : 1))),
+                ],
+              ),
+            ),
+          ),
+        );
+      }
+
+      // Rows of choices, each as tall as its text needs (larger system
+      // fonts too).
+      Widget grid(int columns, List<Widget> children) => Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              for (var r = 0; r < children.length; r += columns) ...[
+                if (r > 0) const SizedBox(height: 8),
+                IntrinsicHeight(
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      for (var c = 0; c < columns; c++) ...[
+                        if (c > 0) const SizedBox(width: 8),
+                        Expanded(child: r + c < children.length ? children[r + c] : const SizedBox()),
+                      ],
+                    ],
+                  ),
+                ),
+              ],
+            ],
+          );
+
+      final Widget body;
+      switch (kind) {
+        case _ReportPeriod.month:
+          body = grid(3, [
+            for (var m = 1; m <= 12; m++) choice(_ReportsScreenState._monthName(m), null, year * 12 + m - 1, year * 12 + m - 1 - thisMonth),
+          ]);
+        case _ReportPeriod.quarter:
+          final thisQuarterFirst = thisMonth - thisMonth % 12 % 3;
+          body = grid(2, [
+            for (var q = 0; q < 4; q++)
+              choice(_ReportsScreenState._quarterName(q), _ReportsScreenState._quarterMonths(q), year * 12 + q * 3, (year * 12 + q * 3 - thisQuarterFirst) ~/ 3),
+          ]);
+        case _ReportPeriod.year:
+        case _ReportPeriod.custom:
+          final thisYear = thisMonth ~/ 12;
+          body = grid(3, [
+            for (var y = thisYear; y >= min(firstYear, thisYear - 1); y--) choice(persianDigits('$y'), null, y * 12, y - thisYear),
+          ]);
+      }
+      final title = switch (kind) {
+        _ReportPeriod.month => loc('انتخاب ماه'),
+        _ReportPeriod.quarter => loc('انتخاب فصل'),
+        _ => loc('انتخاب سال'),
+      };
+      final current = switch (kind) {
+        _ReportPeriod.month => loc('این ماه'),
+        _ReportPeriod.quarter => loc('این فصل'),
+        _ => loc('امسال'),
+      };
+      return AlertDialog(
+        title: Text(title),
+        content: SizedBox(
+          width: 340,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              // The year, for months and quarters (a later year on the
+              // side of the later months, as everywhere in the app).
+              if (kind != _ReportPeriod.year)
+                Row(
+                  children: [
+                    IconButton(
+                      icon: const Icon(Icons.chevron_left),
+                      tooltip: loc('سال بعد'),
+                      onPressed: year < thisMonth ~/ 12 ? () => setLocal(() => year++) : null,
+                    ),
+                    Expanded(
+                      child: Text(persianDigits('$year'), textAlign: TextAlign.center, style: Theme.of(ctx).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700)),
+                    ),
+                    IconButton(
+                      icon: const Icon(Icons.chevron_right),
+                      tooltip: loc('سال قبل'),
+                      onPressed: year > min(firstYear, thisMonth ~/ 12 - 1) ? () => setLocal(() => year--) : null,
+                    ),
+                  ],
+                ),
+              const SizedBox(height: 8),
+              body,
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, 0), child: Text(current)),
+          TextButton(onPressed: () => Navigator.pop(ctx), child: Text(tr('cancel'))),
+        ],
+      );
+    }),
+  );
+}
+
 class ReportsScreen extends StatefulWidget {
   const ReportsScreen({super.key});
   @override
@@ -17847,30 +17983,14 @@ class _ReportsScreenState extends State<ReportsScreen> {
   }
 
   /// A month's place in time (year * 12 + month), in the chosen calendar.
-  static int _monthIndex(DateTime d) {
-    if (currentCalendarSystem.value == CalendarSystem.jalali) {
-      final j = gregorianToJalali(d.year, d.month, d.day);
-      return j[0] * 12 + j[1] - 1;
-    }
-    return d.year * 12 + d.month - 1;
-  }
+  static int _monthIndex(DateTime d) => calendarMonthIndex(d);
 
   /// This month's place in time (see [_monthIndex]).
   int get _thisMonth => _monthIndex(DateTime.now());
 
-  /// The first month of period [kind] [k] steps from the current one, in
-  /// months from this one, and how many months it has. Quarters and years
-  /// follow the calendar chosen in Settings (a Jalali quarter is a season,
-  /// starting with Farvardin, Tir, Mehr or Dey).
-  (int first, int months) _span(_ReportPeriod kind, int k) {
-    final monthNo = _thisMonth % 12; // 0-11
-    return switch (kind) {
-      _ReportPeriod.month => (k, 1),
-      _ReportPeriod.quarter => (-(monthNo % 3) + 3 * k, 3),
-      _ReportPeriod.year => (-monthNo + 12 * k, 12),
-      _ReportPeriod.custom => (0, 0),
-    };
-  }
+  /// The first month of period [kind] [k] steps from the current one (see
+  /// [_periodSpan]).
+  (int first, int months) _span(_ReportPeriod kind, int k) => _periodSpan(kind, k);
 
   /// The days of period [kind] [k] steps from the current one (the current
   /// one up to today).
@@ -18019,144 +18139,7 @@ class _ReportsScreenState extends State<ReportsScreen> {
       await _pickCustomRange();
       return;
     }
-    final thisMonth = _thisMonth;
-    final firstYear = _firstYear;
-    final (first, _) = _span(period, periodOffset);
-    var year = (thisMonth + first) ~/ 12;
-    final picked = await showDialog<int>(
-      context: context,
-      builder: (ctx) => StatefulBuilder(builder: (ctx, setLocal) {
-        final scheme = Theme.of(ctx).colorScheme;
-        // One choice: selected (the period shown now) or not, and disabled
-        // when it hasn't begun yet.
-        Widget choice(String label, String? sub, int firstMonth, int offset) {
-          final selected = offset == periodOffset;
-          final future = firstMonth > thisMonth;
-          return Material(
-            color: selected ? scheme.primaryContainer : scheme.surfaceContainerHighest.withValues(alpha: future ? 0.3 : 1),
-            borderRadius: BorderRadius.circular(12),
-            child: InkWell(
-              borderRadius: BorderRadius.circular(12),
-              onTap: future ? null : () => Navigator.pop(ctx, offset),
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 10),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    Text(
-                      label,
-                      textAlign: TextAlign.center,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
-                        color: future ? scheme.onSurface.withValues(alpha: 0.38) : (selected ? scheme.onPrimaryContainer : scheme.onSurface),
-                      ),
-                    ),
-                    if (sub != null)
-                      Text(sub,
-                          textAlign: TextAlign.center,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(fontSize: 11, color: scheme.onSurfaceVariant.withValues(alpha: future ? 0.38 : 1))),
-                  ],
-                ),
-              ),
-            ),
-          );
-        }
-
-        // Rows of choices, each as tall as its text needs (larger system
-        // fonts too).
-        Widget grid(int columns, List<Widget> children) => Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                for (var r = 0; r < children.length; r += columns) ...[
-                  if (r > 0) const SizedBox(height: 8),
-                  IntrinsicHeight(
-                    child: Row(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        for (var c = 0; c < columns; c++) ...[
-                          if (c > 0) const SizedBox(width: 8),
-                          Expanded(child: r + c < children.length ? children[r + c] : const SizedBox()),
-                        ],
-                      ],
-                    ),
-                  ),
-                ],
-              ],
-            );
-
-        final Widget body;
-        switch (period) {
-          case _ReportPeriod.month:
-            body = grid(3, [
-              for (var m = 1; m <= 12; m++) choice(_monthName(m), null, year * 12 + m - 1, year * 12 + m - 1 - thisMonth),
-            ]);
-          case _ReportPeriod.quarter:
-            final thisQuarterFirst = thisMonth - thisMonth % 12 % 3;
-            body = grid(2, [
-              for (var q = 0; q < 4; q++)
-                choice(_quarterName(q), _quarterMonths(q), year * 12 + q * 3, (year * 12 + q * 3 - thisQuarterFirst) ~/ 3),
-            ]);
-          case _ReportPeriod.year:
-          case _ReportPeriod.custom:
-            final thisYear = thisMonth ~/ 12;
-            body = grid(3, [
-              for (var y = thisYear; y >= min(firstYear, thisYear - 1); y--) choice(persianDigits('$y'), null, y * 12, y - thisYear),
-            ]);
-        }
-        final title = switch (period) {
-          _ReportPeriod.month => loc('انتخاب ماه'),
-          _ReportPeriod.quarter => loc('انتخاب فصل'),
-          _ => loc('انتخاب سال'),
-        };
-        final current = switch (period) {
-          _ReportPeriod.month => loc('این ماه'),
-          _ReportPeriod.quarter => loc('این فصل'),
-          _ => loc('امسال'),
-        };
-        return AlertDialog(
-          title: Text(title),
-          content: SizedBox(
-            width: 340,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                // The year, for months and quarters (a later year on the
-                // side of the later months, as everywhere in the app).
-                if (period != _ReportPeriod.year)
-                  Row(
-                    children: [
-                      IconButton(
-                        icon: const Icon(Icons.chevron_left),
-                        tooltip: loc('سال بعد'),
-                        onPressed: year < thisMonth ~/ 12 ? () => setLocal(() => year++) : null,
-                      ),
-                      Expanded(
-                        child: Text(persianDigits('$year'), textAlign: TextAlign.center, style: Theme.of(ctx).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700)),
-                      ),
-                      IconButton(
-                        icon: const Icon(Icons.chevron_right),
-                        tooltip: loc('سال قبل'),
-                        onPressed: year > min(firstYear, thisMonth ~/ 12 - 1) ? () => setLocal(() => year--) : null,
-                      ),
-                    ],
-                  ),
-                const SizedBox(height: 8),
-                body,
-              ],
-            ),
-          ),
-          actions: [
-            TextButton(onPressed: () => Navigator.pop(ctx, 0), child: Text(current)),
-            TextButton(onPressed: () => Navigator.pop(ctx), child: Text(tr('cancel'))),
-          ],
-        );
-      }),
-    );
+    final picked = await _pickCalendarPeriod(context, period, selected: periodOffset, firstYear: _firstYear);
     if (picked == null) return;
     _setPeriod(period, picked);
   }
@@ -19229,7 +19212,10 @@ class _ForecastScreenState extends State<ForecastScreen> {
 // ============================== Month calendar summary ==============================
 
 class MonthCalendarScreen extends StatefulWidget {
-  const MonthCalendarScreen({super.key});
+  const MonthCalendarScreen({this.tabs, super.key});
+
+  /// As a tab of Upcoming payments ([UpcomingHubScreen]).
+  final PageTabs? tabs;
   @override
   State<MonthCalendarScreen> createState() => _MonthCalendarScreenState();
 }
@@ -19382,7 +19368,7 @@ class _MonthCalendarScreenState extends State<MonthCalendarScreen> {
 
   @override
   Widget build(BuildContext context) {
-    if (loading) return const Scaffold(body: Center(child: CircularProgressIndicator()));
+    if (loading) return loadingPage(widget.tabs);
     final colors = ChartColors.of(context);
     final scheme = Theme.of(context).colorScheme;
     final muted = TextStyle(fontSize: 12, color: scheme.onSurfaceVariant);
@@ -19476,7 +19462,7 @@ class _MonthCalendarScreenState extends State<MonthCalendarScreen> {
             : const ['M', 'T', 'W', 'T', 'F', 'S', 'S'];
 
     return Scaffold(
-      appBar: AppBar(title: Text(tr('month_calendar'))),
+      appBar: tabbedAppBar(widget.tabs, tr('month_calendar')),
       body: ListView(
         padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
         children: [
@@ -23146,6 +23132,10 @@ class CategoryManagementScreen extends StatefulWidget {
 class _CategoryManagementScreenState extends State<CategoryManagementScreen> {
   List<Category> categories = [];
   bool loading = true;
+
+  /// How many transactions a deleted category left behind (they are listed
+  /// from here).
+  int leftBehind = 0;
   TxType selectedType = TxType.expense;
   Set<String> collapsed = {};
 
@@ -23157,6 +23147,7 @@ class _CategoryManagementScreenState extends State<CategoryManagementScreen> {
 
   Future<void> _load() async {
     categories = await Store.loadCategories();
+    leftBehind = (await Store.loadTransactions()).where(leftByDeletedCategory).length;
     // Start with every top-level category collapsed, so the list is
     // compact when first opening this screen.
     collapsed = categories.where((c) => c.parentId == null && categories.any((x) => x.parentId == c.id)).map((c) => c.id).toSet();
@@ -23268,7 +23259,12 @@ class _CategoryManagementScreenState extends State<CategoryManagementScreen> {
 
     setState(() => categories = newCategories);
     await Store.saveCategories(newCategories);
-    if (txChanged) await Store.saveTransactions(newTx);
+    if (txChanged) {
+      await Store.saveTransactions(newTx);
+      // The line that lists them shows (or counts) them right away.
+      final n = newTx.where(leftByDeletedCategory).length;
+      if (mounted) setState(() => leftBehind = n);
+    }
   }
 
   List<Widget> _buildTree(String? parentId, int depth) {
@@ -23339,6 +23335,25 @@ class _CategoryManagementScreenState extends State<CategoryManagementScreen> {
               onSelectionChanged: (s) => setState(() => selectedType = s.first),
             ),
           ),
+          // Transactions a deleted category left behind, to put in another.
+          if (leftBehind > 0)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+              child: Card(
+                margin: EdgeInsets.zero,
+                child: ListTile(
+                  leading: const Icon(Icons.rule_folder_outlined),
+                  title: Text(tr('affected_by_category_delete')),
+                  subtitle: Text(locf('{0} تراکنش', [persianDigits('$leftBehind')])),
+                  trailing: const Icon(Icons.chevron_left),
+                  onTap: () async {
+                    await Navigator.push(context, MaterialPageRoute(builder: (_) => const AffectedTransactionsScreen()));
+                    final n = (await Store.loadTransactions()).where(leftByDeletedCategory).length;
+                    if (mounted) setState(() => leftBehind = n);
+                  },
+                ),
+              ),
+            ),
           Expanded(
             child: tree.isEmpty
                 ? Center(child: Text(loc('دسته‌بندی‌ای وجود ندارد.')))
@@ -23564,7 +23579,7 @@ class _AccountManagementScreenState extends State<AccountManagementScreen> {
         builder: (ctx) => AlertDialog(
           title: Text(loc('پیشنهاد پشتیبان‌گیری')),
           content: Text(
-            loc('چون حساب‌هایی با واحدهای پول مختلف داری، پیشنهاد می‌شه قبل از ادامه، از «تنظیمات › پشتیبان‌گیری و بازیابی» یه نسخه‌ی پشتیبان بگیری.'),
+            loc('چون حساب‌هایی با واحدهای پول مختلف داری، پیشنهاد می‌شه قبل از ادامه، از «حساب‌ها و داده‌ها › پشتیبان‌گیری و بازیابی» یه نسخه‌ی پشتیبان بگیری.'),
           ),
           actions: [
             TextButton(onPressed: () => Navigator.pop(ctx, false), child: Text(tr('cancel'))),

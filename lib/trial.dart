@@ -239,7 +239,7 @@ class Entitlements {
 /// The menu entries that are in the full version (marked «ویژه» in the trial
 /// version from the start; opening one once the trial is over shows what the
 /// full version has).
-const premiumMenuIndices = {22, 19, 8, 10, 9, 14, 18, 15, 16, 7, 17};
+const premiumMenuIndices = {19, 8, 9, 14, 15, 7, 17};
 
 /// The small «ویژه» mark of what is in the full version (with a lock once
 /// the trial is over).
