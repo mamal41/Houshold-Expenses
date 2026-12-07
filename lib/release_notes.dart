@@ -9,10 +9,15 @@ import 'main.dart';
 /// Raised with every Bazaar release that brings something to tell (with
 /// its notes added to [releaseNoteHistory]): after updating, the notes of
 /// every release not seen yet are shown once. A new install shows none.
-const kReleaseNotesVersion = 6;
+const kReleaseNotesVersion = 7;
 
 /// What each release brought, in short lines, the newest first.
 List<(int, List<(IconData, String)>)> releaseNoteHistory() => [
+      (7, [
+        (Icons.menu_book_outlined, loc('راهنمای کامل صفحه‌ها: در صفحه‌هایی که نمودار و نوار دارند (خانه، بودجه، پس‌انداز، گزارش، پرداخت‌های پیش‌رو، تقویم ماه، پیش‌بینی هزینه و ارزش خالص)، دکمه‌ی «i» کنار عنوان توضیح می‌دهد هر بخش چه نشان می‌دهد و چطور خوانده می‌شود.')),
+        (Icons.error_outline, loc('اگر فیلد ضروری‌ای خالی بماند (مثلاً مبلغ هدف پس‌انداز)، با زدن «ذخیره» زیر همان فیلد پیغام می‌آید و پنجره بسته نمی‌شود.')),
+        (Icons.repeat, loc('تراکنش‌های تکرارشونده در دو زبانه: «جاری» و «پایان‌یافته».')),
+      ]),
       (6, [
         (Icons.menu_open, loc('منوی برنامه مرتب شد: گزینه‌ها در گروه‌های «تراکنش‌ها»، «برنامه‌ریزی و بودجه»، «تحلیل» و «حساب‌ها و داده‌ها» هستند و هر گروه با یک ضربه باز و بسته می‌شود.')),
         (Icons.tab_outlined, loc('صفحه‌های هم‌خانواده یکی شدند و با زبانه از هم جدا می‌شوند: «پرداخت‌های پیش‌رو» با تقویم ماه، «بودجه‌ی ماهانه» با بودجه‌بندی صفر-پایه، و «پس‌انداز» با پیشنهاد پس‌انداز. پیش‌نویس‌ها و تکراری‌ها هم یک گزینه شدند.')),

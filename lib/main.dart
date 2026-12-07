@@ -29,6 +29,7 @@ import 'package:image/image.dart' as img;
 import 'assistant.dart';
 import 'category_filter.dart';
 import 'menu_tabs.dart';
+import 'page_guides.dart';
 import 'release_notes.dart';
 import 'reminders.dart';
 import 'sync.dart';
@@ -40,6 +41,7 @@ export 'assistant.dart';
 export 'assistant_data.dart';
 export 'category_filter.dart';
 export 'menu_tabs.dart';
+export 'page_guides.dart';
 export 'release_notes.dart';
 export 'reminders.dart';
 export 'trial.dart';
@@ -1138,9 +1140,12 @@ Future<Account?> editDayRate(BuildContext context, Account a, String mainCurrenc
   final ctrl = TextEditingController(
     text: a.rateUpdatedAt == null && a.exchangeRateToMain == 1.0 ? '' : formatAmountInput(dayRateForDisplay(a, mainCurrency), maxDecimals: 6),
   );
+  var tried = false;
   final typed = await showDialog<double>(
     context: context,
-    builder: (ctx) => AlertDialog(
+    builder: (ctx) => StatefulBuilder(builder: (ctx, setLocal) {
+      final problem = amountProblem(ctrl.text, loc('نرخ روز را وارد کنید.'));
+      return AlertDialog(
       title: Text(locf('نرخ روز {0}', [(a.name)])),
       content: Column(
         mainAxisSize: MainAxisSize.min,
@@ -1150,8 +1155,13 @@ Future<Account?> editDayRate(BuildContext context, Account a, String mainCurrenc
             controller: ctrl,
             keyboardType: const TextInputType.numberWithOptions(decimal: true),
             inputFormatters: const [AmountInputFormatter()],
-            decoration: InputDecoration(labelText: dayRateLabel(a.currency, mainCurrency), border: const OutlineInputBorder()),
+            decoration: InputDecoration(
+              labelText: dayRateLabel(a.currency, mainCurrency),
+              border: const OutlineInputBorder(),
+              errorText: missingText(tried, problem),
+            ),
             autofocus: true,
+            onChanged: (_) => setLocal(() {}),
           ),
           const SizedBox(height: 8),
           Text(
@@ -1162,9 +1172,13 @@ Future<Account?> editDayRate(BuildContext context, Account a, String mainCurrenc
       ),
       actions: [
         TextButton(onPressed: () => Navigator.pop(ctx), child: Text(tr('cancel'))),
-        FilledButton(onPressed: () => Navigator.pop(ctx, parseAmount(ctrl.text)), child: Text(tr('save'))),
+        FilledButton(
+          onPressed: () => problem == null ? Navigator.pop(ctx, parseAmount(ctrl.text)) : setLocal(() => tried = true),
+          child: Text(tr('save')),
+        ),
       ],
-    ),
+    );
+    }),
   );
   if (typed == null || typed <= 0) return null;
   final updated = a.copyWith(
@@ -1523,6 +1537,66 @@ Future<void> showInfoDialog(BuildContext context, String title, String text) {
       content: Text(text, style: const TextStyle(fontSize: 13, height: 1.7)),
       actions: [FilledButton(onPressed: () => Navigator.pop(ctx), child: Text(tr('confirm')))],
     ),
+  );
+}
+
+// A box with a required field doesn't close without saving: it stays open
+// and says, under the field, what is missing.
+
+/// The message under a required field once saving was tried while it is
+/// still missing ([problem], null when it's fine); nothing before that.
+String? missingText(bool tried, String? problem) => tried ? problem : null;
+
+/// Why an amount can't be saved (null: it can): it's empty
+/// ([emptyMessage]), not a number, or not more than zero (zero is fine with
+/// [allowZero]).
+String? amountProblem(String text, String emptyMessage, {bool allowZero = false}) {
+  if (text.trim().isEmpty) return emptyMessage;
+  final v = parseAmount(text);
+  if (v == null) return loc('مبلغ معتبر وارد کنید.');
+  if (v < 0 || (!allowZero && v == 0)) return loc('مبلغ باید بیشتر از صفر باشد.');
+  return null;
+}
+
+/// A box asking for a name ([label]): saved empty, it says [emptyMessage]
+/// under the field and stays open. The name (trimmed), or null when
+/// cancelled.
+Future<String?> askName(
+  BuildContext context, {
+  required String title,
+  required String label,
+  required String emptyMessage,
+  String initial = '',
+  String? saveText,
+}) {
+  final ctrl = TextEditingController(text: initial);
+  var tried = false;
+  return showDialog<String>(
+    context: context,
+    builder: (ctx) => StatefulBuilder(builder: (ctx, setLocal) {
+      void save() {
+        if (ctrl.text.trim().isEmpty) {
+          setLocal(() => tried = true);
+          return;
+        }
+        Navigator.pop(ctx, ctrl.text.trim());
+      }
+
+      return AlertDialog(
+        title: Text(title),
+        content: TextField(
+          controller: ctrl,
+          autofocus: true,
+          decoration: InputDecoration(labelText: label, errorText: missingText(tried, ctrl.text.trim().isEmpty ? emptyMessage : null)),
+          onChanged: (_) => setLocal(() {}),
+          onSubmitted: (_) => save(),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: Text(tr('cancel'))),
+          FilledButton(onPressed: save, child: Text(saveText ?? tr('save'))),
+        ],
+      );
+    }),
   );
 }
 
@@ -9093,6 +9167,7 @@ class _HomeScreenState extends State<HomeScreen> with RouteAware, SingleTickerPr
         // On a computer the side menu already shows the app's name.
         title: Text(desktopSideMenu(context) ? tr('home') : tr('app_title')),
         actions: [
+          guideButton(context, tr('home'), homeGuide),
           Padding(
             padding: const EdgeInsets.only(left: 16),
             child: AnimatedBuilder(
@@ -11126,104 +11201,134 @@ class _RecurringTransactionsScreenState extends State<RecurringTransactionsScree
     await _load();
   }
 
+  /// When a finished series' last payment was.
+  DateTime _lastPayment(Transaction t) => computeRecurrenceOccurrences(t).lastOrNull ?? t.date;
+
   @override
   Widget build(BuildContext context) {
     if (loading) return const Scaffold(body: Center(child: CircularProgressIndicator()));
-    return Scaffold(
-      appBar: AppBar(title: Text(tr('recurring_transactions'))),
-      body: tx.isEmpty
-          ? Center(child: Text(loc('تراکنش تکرارشونده‌ای وجود ندارد.')))
-          : ListView(
-              padding: const EdgeInsets.all(16),
-              children: tx.map((t) {
-                // The series' own next payment (installments and end date
-                // respected), not just the next matching day.
-                final now = DateTime.now();
-                final today = DateTime(now.year, now.month, now.day);
-                final upcoming = computeRecurrenceOccurrences(t).where((d) => !d.isBefore(today));
-                final next = upcoming.isEmpty ? null : upcoming.first;
-                return Dismissible(
-                  key: ValueKey(t.id),
-                  direction: DismissDirection.endToStart,
-                  background: Container(
-                    alignment: Alignment.centerLeft,
-                    padding: const EdgeInsets.symmetric(horizontal: 20),
-                    color: Colors.red.shade400,
-                    child: const Icon(Icons.delete, color: Colors.white),
-                  ),
-                  confirmDismiss: (_) => showDialog<bool>(
-                    context: context,
-                    builder: (ctx) => AlertDialog(
-                      title: Text(loc('حذف تراکنش تکرارشونده')),
-                      content: Text(loc('این تراکنش تکرارشونده حذف شود؟')),
-                      actions: [
-                        TextButton(onPressed: () => Navigator.pop(ctx, false), child: Text(tr('cancel'))),
-                        FilledButton(onPressed: () => Navigator.pop(ctx, true), child: Text(tr('delete'))),
-                      ],
-                    ),
-                  ),
-                  onDismissed: (_) => _delete(t),
-                  child: Card(
-                    child: ListTile(
-                      leading: CircleAvatar(
-                        backgroundColor: t.type == TxType.income ? Colors.green.shade100 : Colors.red.shade100,
-                        child: Icon(
-                          iconForCategory(
-                            categories.where((c) => c.id == t.categoryId).isEmpty
-                                ? Category(id: t.categoryId, name: '', type: t.type)
-                                : categories.firstWhere((c) => c.id == t.categoryId),
-                            categories,
-                          ),
-                          color: t.type == TxType.income ? Colors.green.shade800 : Colors.red.shade800,
-                        ),
-                      ),
-                      title: Text(categoryName(t.categoryId)),
-                      subtitle: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            '${_recurrenceLabel(t)}'
-                            ' • ${next != null ? locf('سررسید بعدی: {0}', [formatDate(next)]) : loc('همه‌ی پرداخت‌ها انجام شده')}'
-                            '${next != null && installmentLabel(t, next) != null ? ' (${installmentLabel(t, next)})' : ''}',
-                          ),
-                          // First payment off the due day (saved before this
-                          // was asked): say so, with a way to fix it.
-                          if (offRuleOf(t) != null && !offRuleOk.contains(offRuleKey(t)))
-                            Padding(
-                              padding: const EdgeInsets.only(top: 4),
-                              child: Row(
-                                children: [
-                                  Icon(Icons.warning_amber_rounded, size: 15, color: ChartColors.of(context).warningText),
-                                  const SizedBox(width: 4),
-                                  Expanded(
-                                    child: Text(
-                                      locf('اولین پرداخت ({0}) روز {1} ماه نیست', [formatDate(t.date), persianDigits('${t.recurrenceDay}')]),
-                                      style: TextStyle(fontSize: 12, color: ChartColors.of(context).warningText),
-                                    ),
-                                  ),
-                                  TextButton(
-                                    onPressed: () => _fixFirstPayment(t),
-                                    style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
-                                    child: Text(loc('بررسی')),
-                                  ),
-                                ],
-                              ),
-                            ),
-                        ],
-                      ),
-                      trailing: Text(
-                        ltr(t.type == TxType.income ? '+' : '-') + formatMoney(t.amount, currencyOf(t.accountId)),
-                        style: TextStyle(
-                          fontWeight: FontWeight.bold,
-                          color: t.type == TxType.income ? Colors.green.shade700 : Colors.red.shade700,
-                        ),
-                      ),
-                      onTap: () => _openEditor(t),
-                    ),
-                  ),
-                );
-              }).toList(),
+    // Each series' own next payment (installments and end date respected),
+    // not just the next matching day; none left: the series is finished.
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+    final nextOf = <String, DateTime?>{
+      for (final t in tx) t.id: computeRecurrenceOccurrences(t).where((d) => !d.isBefore(today)).firstOrNull,
+    };
+    final ongoing = tx.where((t) => nextOf[t.id] != null).toList();
+    final finished = tx.where((t) => nextOf[t.id] == null).toList();
+    // The series still running and the finished ones, each in its tab.
+    return DefaultTabController(
+      length: 2,
+      child: Scaffold(
+        appBar: AppBar(
+          title: Text(tr('recurring_transactions')),
+          bottom: TabBar(
+            tabs: [
+              Tab(text: locf('جاری ({0})', [persianDigits('${ongoing.length}')])),
+              Tab(text: locf('پایان‌یافته ({0})', [persianDigits('${finished.length}')])),
+            ],
+          ),
+        ),
+        body: TabBarView(
+          children: [
+            _seriesList(ongoing, nextOf, loc('تراکنش تکرارشونده‌ی جاری‌ای وجود ندارد.')),
+            _seriesList(finished, nextOf, loc('هنوز هیچ تراکنش تکرارشونده‌ای به پایان نرسیده است.')),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _seriesList(List<Transaction> series, Map<String, DateTime?> nextOf, String empty) {
+    if (series.isEmpty) {
+      return Center(child: Padding(padding: const EdgeInsets.all(24), child: Text(empty, textAlign: TextAlign.center)));
+    }
+    return ListView(
+      padding: const EdgeInsets.all(16),
+      children: [for (final t in series) _seriesTile(t, nextOf[t.id])],
+    );
+  }
+
+  Widget _seriesTile(Transaction t, DateTime? next) {
+    return Dismissible(
+      key: ValueKey(t.id),
+      direction: DismissDirection.endToStart,
+      background: Container(
+        alignment: Alignment.centerLeft,
+        padding: const EdgeInsets.symmetric(horizontal: 20),
+        color: Colors.red.shade400,
+        child: const Icon(Icons.delete, color: Colors.white),
+      ),
+      confirmDismiss: (_) => showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: Text(loc('حذف تراکنش تکرارشونده')),
+          content: Text(loc('این تراکنش تکرارشونده حذف شود؟')),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: Text(tr('cancel'))),
+            FilledButton(onPressed: () => Navigator.pop(ctx, true), child: Text(tr('delete'))),
+          ],
+        ),
+      ),
+      onDismissed: (_) => _delete(t),
+      child: Card(
+        child: ListTile(
+          leading: CircleAvatar(
+            backgroundColor: t.type == TxType.income ? Colors.green.shade100 : Colors.red.shade100,
+            child: Icon(
+              iconForCategory(
+                categories.where((c) => c.id == t.categoryId).isEmpty
+                    ? Category(id: t.categoryId, name: '', type: t.type)
+                    : categories.firstWhere((c) => c.id == t.categoryId),
+                categories,
+              ),
+              color: t.type == TxType.income ? Colors.green.shade800 : Colors.red.shade800,
             ),
+          ),
+          title: Text(categoryName(t.categoryId)),
+          subtitle: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                '${_recurrenceLabel(t)}'
+                ' • ${next != null ? locf('سررسید بعدی: {0}', [formatDate(next)]) : locf('آخرین پرداخت: {0}', [formatDate(_lastPayment(t))])}'
+                '${next != null && installmentLabel(t, next) != null ? ' (${installmentLabel(t, next)})' : ''}',
+              ),
+              // First payment off the due day (saved before this
+              // was asked): say so, with a way to fix it.
+              if (offRuleOf(t) != null && !offRuleOk.contains(offRuleKey(t)))
+                Padding(
+                  padding: const EdgeInsets.only(top: 4),
+                  child: Row(
+                    children: [
+                      Icon(Icons.warning_amber_rounded, size: 15, color: ChartColors.of(context).warningText),
+                      const SizedBox(width: 4),
+                      Expanded(
+                        child: Text(
+                          locf('اولین پرداخت ({0}) روز {1} ماه نیست', [formatDate(t.date), persianDigits('${t.recurrenceDay}')]),
+                          style: TextStyle(fontSize: 12, color: ChartColors.of(context).warningText),
+                        ),
+                      ),
+                      TextButton(
+                        onPressed: () => _fixFirstPayment(t),
+                        style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
+                        child: Text(loc('بررسی')),
+                      ),
+                    ],
+                  ),
+                ),
+            ],
+          ),
+          trailing: Text(
+            ltr(t.type == TxType.income ? '+' : '-') + formatMoney(t.amount, currencyOf(t.accountId)),
+            style: TextStyle(
+              fontWeight: FontWeight.bold,
+              color: t.type == TxType.income ? Colors.green.shade700 : Colors.red.shade700,
+            ),
+          ),
+          onTap: () => _openEditor(t),
+        ),
+      ),
     );
   }
 }
@@ -11449,6 +11554,7 @@ class _UpcomingPaymentsScreenState extends State<UpcomingPaymentsScreen> {
         widget.tabs,
         tr('upcoming_payments'),
         actions: [
+          guideButton(context, loc('پرداخت‌های پیش‌رو'), upcomingGuide),
           IconButton(
             icon: Icon(showChart ? Icons.bar_chart : Icons.bar_chart_outlined),
             tooltip: showChart ? loc('پنهان کردن نمودار') : loc('نمایش نمودار'),
@@ -12193,7 +12299,11 @@ class _SavingsSuggestionScreenState extends State<SavingsSuggestionScreen> {
         );
 
     return Scaffold(
-      appBar: tabbedAppBar(widget.tabs, tr('savings_suggestion_title')),
+      appBar: tabbedAppBar(
+        widget.tabs,
+        tr('savings_suggestion_title'),
+        actions: [guideButton(context, loc('پیشنهاد پس‌انداز'), savingsSuggestionGuide)],
+      ),
       body: ListView(
         padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
         children: [
@@ -12498,11 +12608,7 @@ class _NetWorthScreenState extends State<NetWorthScreen> {
       appBar: AppBar(
         title: Text(loc('روند ارزش خالص دارایی')),
         actions: [
-          infoButton(
-            context,
-            loc('روند ارزش خالص دارایی'),
-            loc('ارزش خالص دارایی یعنی مجموع موجودی همه‌ی حساب‌هات با هم. این نمودار این عدد رو برای ۱۲ ماه اخیر نشون می‌ده تا ببینی کل دارایی‌ت در طول زمان داره بیشتر می شه یا کمتر.\n\nاگه چند حساب با ارزهای مختلف داری، می‌تونی نرخ تبدیل دستی تنظیم کنی (دکمه‌ی تنظیمات) تا همه با هم جمع بسته بشن.'),
-          ),
+          guideButton(context, loc('روند ارزش خالص دارایی'), netWorthGuide),
           IconButton(icon: const Icon(Icons.settings_outlined), onPressed: _editSettings),
         ],
       ),
@@ -12667,22 +12773,33 @@ class _ZeroBasedBudgetScreenState extends State<ZeroBasedBudgetScreen> {
 
   Future<void> _editAllocation(Category c) async {
     final ctrl = TextEditingController(text: _allocationFor(c.id) > 0 ? formatAmountInput(_allocationFor(c.id)) : '');
+    var tried = false;
     final result = await showDialog<double?>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text(locf('تخصیص {0}', [(c.name)])),
-        content: TextField(
-          controller: ctrl,
-          keyboardType: const TextInputType.numberWithOptions(decimal: true), inputFormatters: const [AmountInputFormatter()],
-          decoration: InputDecoration(labelText: locf('مبلغ تخصیص‌یافته در ماه ({0})', [(currencyLabel(primaryCurrency))])),
-          autofocus: true,
-        ),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx, 0.0), child: Text(loc('صفر کن'))),
-          TextButton(onPressed: () => Navigator.pop(ctx), child: Text(tr('cancel'))),
-          FilledButton(onPressed: () => Navigator.pop(ctx, parseAmount(ctrl.text)), child: Text(tr('save'))),
-        ],
-      ),
+      builder: (ctx) => StatefulBuilder(builder: (ctx, setLocal) {
+        final problem = amountProblem(ctrl.text, loc('مبلغ تخصیص را وارد کنید.'), allowZero: true);
+        return AlertDialog(
+          title: Text(locf('تخصیص {0}', [(c.name)])),
+          content: TextField(
+            controller: ctrl,
+            keyboardType: const TextInputType.numberWithOptions(decimal: true), inputFormatters: const [AmountInputFormatter()],
+            decoration: InputDecoration(
+              labelText: locf('مبلغ تخصیص‌یافته در ماه ({0})', [(currencyLabel(primaryCurrency))]),
+              errorText: missingText(tried, problem),
+            ),
+            autofocus: true,
+            onChanged: (_) => setLocal(() {}),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, 0.0), child: Text(loc('صفر کن'))),
+            TextButton(onPressed: () => Navigator.pop(ctx), child: Text(tr('cancel'))),
+            FilledButton(
+              onPressed: () => problem == null ? Navigator.pop(ctx, parseAmount(ctrl.text)) : setLocal(() => tried = true),
+              child: Text(tr('save')),
+            ),
+          ],
+        );
+      }),
     );
     if (result == null) return;
     final updated = goals.where((g) => g.categoryId != c.id).toList();
@@ -12750,11 +12867,7 @@ class _ZeroBasedBudgetScreenState extends State<ZeroBasedBudgetScreen> {
         widget.tabs,
         tr('zero_based_budget_title'),
         actions: [
-          infoButton(
-            context,
-            tr('zero_based_budget_title'),
-            loc('روش بودجه‌بندی صفر-پایه یعنی هر تومان/ریالی که درآمد داری، از قبل به یه دسته‌بندی یا هدف مشخص اختصاص بدی، طوری که چیزی بدون برنامه نمونه.\n\nاین صفحه درآمد این ماه رو با مجموع تخصیص‌هایی که برای دسته‌بندی‌های هزینه گذاشتی مقایسه می‌کنه؛ اگه چیزی «تخصیص‌نیافته» بمونه یعنی هنوز مشخص نکردی اون بخش از پول قراره کجا بره.'),
-          ),
+          guideButton(context, loc('تقسیم درآمد (صفر-پایه)'), zeroBasedGuide),
         ],
       ),
       body: ListView(
@@ -12894,29 +13007,38 @@ class _BudgetGoalsScreenState extends State<BudgetGoalsScreen> {
   Future<void> _editGoal(Category c) async {
     final existing = goals.where((g) => g.categoryId == c.id).toList();
     final ctrl = TextEditingController(text: existing.isEmpty ? '' : formatAmountInput(existing.first.monthlyAmount));
+    var tried = false;
     final result = await showDialog<double?>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text(locf('هدف هزینه‌ی {0}', [(c.name)])),
-        content: TextField(
-          controller: ctrl,
-          keyboardType: const TextInputType.numberWithOptions(decimal: true), inputFormatters: const [AmountInputFormatter()],
-          decoration: InputDecoration(labelText: locf('مبلغ هدف در ماه ({0})', [(currencyLabel(mainCurrency))]), hintText: loc('مثلاً ۲۰۰,۰۰۰')),
-          autofocus: true,
-        ),
-        actions: [
-          if (existing.isNotEmpty)
-            TextButton(
-              onPressed: () => Navigator.pop(ctx, 0.0),
-              child: Text(loc('حذف هدف'), style: const TextStyle(color: Colors.red)),
+      builder: (ctx) => StatefulBuilder(builder: (ctx, setLocal) {
+        final problem = amountProblem(ctrl.text, loc('مبلغ سقف را وارد کنید.'));
+        return AlertDialog(
+          title: Text(locf('هدف هزینه‌ی {0}', [(c.name)])),
+          content: TextField(
+            controller: ctrl,
+            keyboardType: const TextInputType.numberWithOptions(decimal: true), inputFormatters: const [AmountInputFormatter()],
+            decoration: InputDecoration(
+              labelText: locf('مبلغ هدف در ماه ({0})', [(currencyLabel(mainCurrency))]),
+              hintText: loc('مثلاً ۲۰۰,۰۰۰'),
+              errorText: missingText(tried, problem),
             ),
-          TextButton(onPressed: () => Navigator.pop(ctx), child: Text(tr('cancel'))),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, parseAmount(ctrl.text)),
-            child: Text(tr('save')),
+            autofocus: true,
+            onChanged: (_) => setLocal(() {}),
           ),
-        ],
-      ),
+          actions: [
+            if (existing.isNotEmpty)
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, 0.0),
+                child: Text(loc('حذف هدف'), style: const TextStyle(color: Colors.red)),
+              ),
+            TextButton(onPressed: () => Navigator.pop(ctx), child: Text(tr('cancel'))),
+            FilledButton(
+              onPressed: () => problem == null ? Navigator.pop(ctx, parseAmount(ctrl.text)) : setLocal(() => tried = true),
+              child: Text(tr('save')),
+            ),
+          ],
+        );
+      }),
     );
     if (result == null) return;
     final updated = goals.where((g) => g.categoryId != c.id).toList();
@@ -12959,11 +13081,7 @@ class _BudgetGoalsScreenState extends State<BudgetGoalsScreen> {
         widget.tabs,
         tr('budget_goals'),
         actions: [
-          infoButton(
-            context,
-            tr('budget_goals'),
-            loc('برای هر دسته‌بندی هزینه یه سقف ماهانه تعیین می‌کنی. برنامه خرج این ماه رو با اون سقف مقایسه می‌کنه و وقتی نزدیک یا رد شده باشی، هشدار می‌ده.\n\nاین ابزار مناسبه اگه می‌خوای جلوی خرج زیاد توی یه دسته‌بندی خاص (مثلاً خوراک یا خرید) رو بگیری.'),
-          ),
+          guideButton(context, loc('سقف هر دسته'), budgetCapsGuide),
         ],
       ),
       body: ListView(
@@ -13135,22 +13253,34 @@ class _SavingsGoalsScreenState extends State<SavingsGoalsScreen> {
     final nameCtrl = TextEditingController(text: existing?.name ?? '');
     final amountCtrl = TextEditingController(text: (existing == null ? '' : formatAmountInput(existing.targetAmount)));
     DateTime? targetDate = existing?.targetDate;
+    var tried = false;
     final result = await showDialog<bool>(
       context: context,
       builder: (ctx) => StatefulBuilder(builder: (ctx, setLocal) {
+        final nameProblem = nameCtrl.text.trim().isEmpty ? loc('نام هدف را بنویسید.') : null;
+        final amountMissing = amountProblem(amountCtrl.text, loc('مبلغ هدف را وارد کنید.'));
         return AlertDialog(
           title: Text(existing == null ? loc('هدف پس‌انداز جدید') : loc('ویرایش هدف')),
           content: SingleChildScrollView(
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                TextField(controller: nameCtrl, decoration: InputDecoration(labelText: loc('نام هدف (مثلاً خرید ماشین)')), autofocus: true),
+                TextField(
+                  controller: nameCtrl,
+                  decoration: InputDecoration(labelText: loc('نام هدف (مثلاً خرید ماشین)'), errorText: missingText(tried, nameProblem)),
+                  autofocus: true,
+                  onChanged: (_) => setLocal(() {}),
+                ),
                 const SizedBox(height: 12),
                 TextField(
                   controller: amountCtrl,
                   keyboardType: const TextInputType.numberWithOptions(decimal: true),
                   inputFormatters: const [AmountInputFormatter()],
-                  decoration: InputDecoration(labelText: locf('مبلغ هدف ({0})', [(currencyLabel(mainCurrency))])),
+                  decoration: InputDecoration(
+                    labelText: locf('مبلغ هدف ({0})', [(currencyLabel(mainCurrency))]),
+                    errorText: missingText(tried, amountMissing),
+                  ),
+                  onChanged: (_) => setLocal(() {}),
                 ),
                 const SizedBox(height: 12),
                 ListTile(
@@ -13175,7 +13305,10 @@ class _SavingsGoalsScreenState extends State<SavingsGoalsScreen> {
             if (existing != null)
               TextButton(onPressed: () => Navigator.pop(ctx, null), child: Text(loc('حذف هدف'), style: const TextStyle(color: Colors.red))),
             TextButton(onPressed: () => Navigator.pop(ctx, false), child: Text(tr('cancel'))),
-            FilledButton(onPressed: () => Navigator.pop(ctx, true), child: Text(tr('save'))),
+            FilledButton(
+              onPressed: () => nameProblem == null && amountMissing == null ? Navigator.pop(ctx, true) : setLocal(() => tried = true),
+              child: Text(tr('save')),
+            ),
           ],
         );
       }),
@@ -13206,9 +13339,11 @@ class _SavingsGoalsScreenState extends State<SavingsGoalsScreen> {
   Future<void> _addContribution(SavingsGoal g) async {
     final amountCtrl = TextEditingController();
     DateTime date = DateTime(DateTime.now().year, DateTime.now().month, DateTime.now().day);
+    var tried = false;
     final result = await showDialog<bool>(
       context: context,
       builder: (ctx) => StatefulBuilder(builder: (ctx, setLocal) {
+        final problem = amountProblem(amountCtrl.text, loc('مبلغ واریزی را وارد کنید.'));
         return AlertDialog(
           title: Text(locf('واریز به «{0}»', [(g.name)])),
           content: Column(
@@ -13217,8 +13352,12 @@ class _SavingsGoalsScreenState extends State<SavingsGoalsScreen> {
               TextField(
                 controller: amountCtrl,
                 keyboardType: const TextInputType.numberWithOptions(decimal: true), inputFormatters: const [AmountInputFormatter()],
-                decoration: InputDecoration(labelText: locf('مبلغ واریزی ({0})', [(currencyLabel(mainCurrency))])),
+                decoration: InputDecoration(
+                  labelText: locf('مبلغ واریزی ({0})', [(currencyLabel(mainCurrency))]),
+                  errorText: missingText(tried, problem),
+                ),
                 autofocus: true,
+                onChanged: (_) => setLocal(() {}),
               ),
               const SizedBox(height: 12),
               ListTile(
@@ -13241,7 +13380,10 @@ class _SavingsGoalsScreenState extends State<SavingsGoalsScreen> {
           ),
           actions: [
             TextButton(onPressed: () => Navigator.pop(ctx, false), child: Text(tr('cancel'))),
-            FilledButton(onPressed: () => Navigator.pop(ctx, true), child: Text(tr('confirm'))),
+            FilledButton(
+              onPressed: () => problem == null ? Navigator.pop(ctx, true) : setLocal(() => tried = true),
+              child: Text(tr('confirm')),
+            ),
           ],
         );
       }),
@@ -13446,12 +13588,22 @@ class _SavingsGoalsScreenState extends State<SavingsGoalsScreen> {
                     icon: const Icon(Icons.history, size: 18),
                     label: Text(loc('تاریخچه')),
                   ),
-                  const Spacer(),
-                  if (!reached)
-                    Padding(
-                      padding: const EdgeInsetsDirectional.only(end: 8),
-                      child: Text(locf('{0} مانده', [money(g.targetAmount - current)]), style: muted),
-                    ),
+                  // What's left gives way on a narrow screen (a big amount
+                  // used to push past the card's edge).
+                  Expanded(
+                    child: reached
+                        ? const SizedBox()
+                        : Padding(
+                            padding: const EdgeInsetsDirectional.only(start: 4, end: 8),
+                            child: Text(
+                              locf('{0} مانده', [money(g.targetAmount - current)]),
+                              style: muted,
+                              textAlign: TextAlign.end,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                  ),
                 ],
               ),
             ],
@@ -13465,11 +13617,7 @@ class _SavingsGoalsScreenState extends State<SavingsGoalsScreen> {
         widget.tabs,
         tr('savings_goals'),
         actions: [
-          infoButton(
-            context,
-            tr('savings_goals'),
-            loc('برای یه هدف مشخص (مثلاً خرید ماشین یا سفر) یه مبلغ هدف تعیین می‌کنی و هر بار که پس‌انداز می‌کنی، یه واریزی ثبت می‌کنی.\n\nاین هدف مستقل از حساب‌هاته - فقط پیشرفتت به سمت اون مبلغ رو پیگیری می‌کنه، بدون اینکه به تراکنش‌های روزمره‌ربط داشته باشه.'),
-          ),
+          guideButton(context, tr('savings_goals'), savingsGoalsGuide),
         ],
       ),
       floatingActionButton: FloatingActionButton.extended(
@@ -15245,19 +15393,13 @@ class _ShoppingListsScreenState extends State<ShoppingListsScreen> {
   }
 
   Future<void> _addList() async {
-    final ctrl = TextEditingController();
-    final name = await showDialog<String>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text(loc('لیست خرید جدید')),
-        content: TextField(controller: ctrl, decoration: InputDecoration(labelText: loc('نام لیست (مثلاً خرید هفتگی)')), autofocus: true),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx), child: Text(tr('cancel'))),
-          FilledButton(onPressed: () => Navigator.pop(ctx, ctrl.text.trim()), child: Text(tr('save'))),
-        ],
-      ),
+    final name = await askName(
+      context,
+      title: loc('لیست خرید جدید'),
+      label: loc('نام لیست (مثلاً خرید هفتگی)'),
+      emptyMessage: loc('نام لیست را بنویسید.'),
     );
-    if (name == null || name.isEmpty) return;
+    if (name == null) return;
     final list = ShoppingList(id: 'sl_${DateTime.now().microsecondsSinceEpoch}', name: name);
     lists = [...lists, list];
     await Store.saveShoppingLists(lists);
@@ -15265,19 +15407,14 @@ class _ShoppingListsScreenState extends State<ShoppingListsScreen> {
   }
 
   Future<void> _renameList(ShoppingList l) async {
-    final ctrl = TextEditingController(text: l.name);
-    final name = await showDialog<String>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text(loc('ویرایش نام لیست')),
-        content: TextField(controller: ctrl, decoration: InputDecoration(labelText: loc('نام لیست')), autofocus: true),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx), child: Text(tr('cancel'))),
-          FilledButton(onPressed: () => Navigator.pop(ctx, ctrl.text.trim()), child: Text(tr('save'))),
-        ],
-      ),
+    final name = await askName(
+      context,
+      title: loc('ویرایش نام لیست'),
+      label: loc('نام لیست'),
+      initial: l.name,
+      emptyMessage: loc('نام لیست را بنویسید.'),
     );
-    if (name == null || name.isEmpty || name == l.name) return;
+    if (name == null || name == l.name) return;
     lists = lists.map((x) => x.id == l.id ? x.copyWith(name: name) : x).toList();
     await Store.saveShoppingLists(lists);
     setState(() {});
@@ -15379,14 +15516,22 @@ class _ShoppingListDetailScreenState extends State<ShoppingListDetailScreen> {
     final nameCtrl = TextEditingController(text: existing?.name ?? '');
     final qtyCtrl = TextEditingController(text: persianDigits(existing?.quantity?.toString() ?? ''));
     final priceCtrl = TextEditingController(text: existing?.estimatedPrice == null ? '' : formatAmountInput(existing!.estimatedPrice!));
+    var tried = false;
     final added = await showDialog<bool>(
       context: context,
-      builder: (ctx) => AlertDialog(
+      builder: (ctx) => StatefulBuilder(builder: (ctx, setLocal) {
+        final problem = nameCtrl.text.trim().isEmpty ? loc('نام کالا را بنویسید.') : null;
+        return AlertDialog(
         title: Text(existing == null ? loc('افزودن کالا') : loc('ویرایش کالا')),
         content: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            TextField(controller: nameCtrl, decoration: InputDecoration(labelText: tr('item_name')), autofocus: true),
+            TextField(
+              controller: nameCtrl,
+              decoration: InputDecoration(labelText: tr('item_name'), errorText: missingText(tried, problem)),
+              autofocus: true,
+              onChanged: (_) => setLocal(() {}),
+            ),
             const SizedBox(height: 8),
             TextField(controller: qtyCtrl, keyboardType: TextInputType.number, inputFormatters: const [DigitsInputFormatter()], decoration: InputDecoration(labelText: locf('{0} (اختیاری)', [(tr('quantity'))]))),
             const SizedBox(height: 8),
@@ -15399,9 +15544,13 @@ class _ShoppingListDetailScreenState extends State<ShoppingListDetailScreen> {
         ),
         actions: [
           TextButton(onPressed: () => Navigator.pop(ctx, false), child: Text(tr('cancel'))),
-          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: Text(existing == null ? tr('add') : tr('save'))),
+          FilledButton(
+            onPressed: () => problem == null ? Navigator.pop(ctx, true) : setLocal(() => tried = true),
+            child: Text(existing == null ? tr('add') : tr('save')),
+          ),
         ],
-      ),
+      );
+      }),
     );
     if (added != true || nameCtrl.text.trim().isEmpty) return;
     final item = ShoppingListItem(
@@ -15475,19 +15624,14 @@ class _ShoppingListDetailScreenState extends State<ShoppingListDetailScreen> {
             icon: const Icon(Icons.edit_outlined),
             tooltip: loc('ویرایش نام لیست'),
             onPressed: () async {
-              final ctrl = TextEditingController(text: currentList.name);
-              final name = await showDialog<String>(
-                context: context,
-                builder: (ctx) => AlertDialog(
-                  title: Text(loc('ویرایش نام لیست')),
-                  content: TextField(controller: ctrl, decoration: InputDecoration(labelText: loc('نام لیست')), autofocus: true),
-                  actions: [
-                    TextButton(onPressed: () => Navigator.pop(ctx), child: Text(tr('cancel'))),
-                    FilledButton(onPressed: () => Navigator.pop(ctx, ctrl.text.trim()), child: Text(tr('save'))),
-                  ],
-                ),
+              final name = await askName(
+                context,
+                title: loc('ویرایش نام لیست'),
+                label: loc('نام لیست'),
+                initial: currentList.name,
+                emptyMessage: loc('نام لیست را بنویسید.'),
               );
-              if (name == null || name.isEmpty || name == currentList.name) return;
+              if (name == null || name == currentList.name) return;
               _updateList(currentList.copyWith(name: name));
               await _persist();
             },
@@ -18785,7 +18929,10 @@ class _ReportsScreenState extends State<ReportsScreen> {
 
     final wide = defaultTargetPlatform == TargetPlatform.windows && MediaQuery.sizeOf(context).width >= 1100;
     return Scaffold(
-      appBar: AppBar(title: Text(tr('full_reporting'))),
+      appBar: AppBar(
+        title: Text(tr('full_reporting')),
+        actions: [guideButton(context, tr('full_reporting'), reportsGuide)],
+      ),
       body: ListView(
         padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
         children: [
@@ -19031,7 +19178,10 @@ class _ForecastScreenState extends State<ForecastScreen> {
 
     final anyHistory = averages.any((a) => a > 0);
     return Scaffold(
-      appBar: AppBar(title: Text(tr('expense_forecast'))),
+      appBar: AppBar(
+        title: Text(tr('expense_forecast')),
+        actions: [guideButton(context, tr('expense_forecast'), forecastGuide)],
+      ),
       body: ListView(
         padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
         children: [
@@ -19462,7 +19612,11 @@ class _MonthCalendarScreenState extends State<MonthCalendarScreen> {
             : const ['M', 'T', 'W', 'T', 'F', 'S', 'S'];
 
     return Scaffold(
-      appBar: tabbedAppBar(widget.tabs, tr('month_calendar')),
+      appBar: tabbedAppBar(
+        widget.tabs,
+        tr('month_calendar'),
+        actions: [guideButton(context, loc('تقویم ماه'), monthCalendarGuide)],
+      ),
       body: ListView(
         padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
         children: [
@@ -19621,7 +19775,7 @@ class _MonthCalendarScreenState extends State<MonthCalendarScreen> {
                         for (final a in [0.1, 0.22, 0.4])
                           Container(width: 12, height: 12, margin: const EdgeInsets.only(left: 2), decoration: BoxDecoration(color: colors.bad.withValues(alpha: a), borderRadius: BorderRadius.circular(3))),
                         const SizedBox(width: 6),
-                        Text(loc('رنگ روز: هرچه پررنگ‌تر، هزینه بیشتر'), style: muted.copyWith(fontSize: 11.5)),
+                        Flexible(child: Text(loc('رنگ روز: هرچه پررنگ‌تر، هزینه بیشتر'), style: muted.copyWith(fontSize: 11.5))),
                       ]),
                       Row(mainAxisSize: MainAxisSize.min, children: [
                         Container(width: 12, height: 12, decoration: BoxDecoration(border: Border.all(color: colors.accent, width: 2), borderRadius: BorderRadius.circular(3))),
@@ -20398,15 +20552,23 @@ class _ReceiptReviewScreenState extends State<ReceiptReviewScreen> {
     final qtyCtrl = TextEditingController(text: persianDigits(existing?.quantity?.toString() ?? '1'));
     final priceCtrl = TextEditingController(text: existing?.price == null ? '' : formatAmountInput(existing!.price!));
     final warrantyCtrl = TextEditingController(text: existing?.warrantyNote ?? '');
+    var tried = false;
     final added = await showDialog<bool>(
       context: context,
-      builder: (ctx) => AlertDialog(
+      builder: (ctx) => StatefulBuilder(builder: (ctx, setLocal) {
+        final problem = nameCtrl.text.trim().isEmpty ? loc('نام کالا را بنویسید.') : null;
+        return AlertDialog(
         title: Text(editIndex == null ? loc('افزودن کالا') : loc('ویرایش کالا')),
         content: SingleChildScrollView(
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              TextField(controller: nameCtrl, decoration: InputDecoration(labelText: tr('item_name')), autofocus: true),
+              TextField(
+                controller: nameCtrl,
+                decoration: InputDecoration(labelText: tr('item_name'), errorText: missingText(tried, problem)),
+                autofocus: true,
+                onChanged: (_) => setLocal(() {}),
+              ),
               const SizedBox(height: 8),
               TextField(controller: qtyCtrl, keyboardType: TextInputType.number, inputFormatters: const [DigitsInputFormatter()], decoration: InputDecoration(labelText: tr('quantity'))),
               const SizedBox(height: 8),
@@ -20422,9 +20584,13 @@ class _ReceiptReviewScreenState extends State<ReceiptReviewScreen> {
         ),
         actions: [
           TextButton(onPressed: () => Navigator.pop(ctx, false), child: Text(tr('cancel'))),
-          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: Text(editIndex == null ? loc('افزودن') : loc('ذخیره'))),
+          FilledButton(
+            onPressed: () => problem == null ? Navigator.pop(ctx, true) : setLocal(() => tried = true),
+            child: Text(editIndex == null ? loc('افزودن') : loc('ذخیره')),
+          ),
         ],
-      ),
+      );
+      }),
     );
     if (added != true || nameCtrl.text.trim().isEmpty) return;
     final entry = ReceiptItemEntry(
@@ -21749,22 +21915,14 @@ class _PayslipFieldsEditorState extends State<PayslipFieldsEditor> {
     widget.onCustomChanged(list);
   }
 
-  Future<String?> _askName(String title, String initial) async {
-    final ctrl = TextEditingController(text: initial);
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text(title),
-        content: TextField(controller: ctrl, autofocus: true, decoration: InputDecoration(labelText: loc('نام فیلد'))),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx, false), child: Text(tr('cancel'))),
-          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: Text(tr('confirm'))),
-        ],
-      ),
-    );
-    final name = ctrl.text.trim();
-    return ok == true && name.isNotEmpty ? name : null;
-  }
+  Future<String?> _askName(String title, String initial) => askName(
+        context,
+        title: title,
+        label: loc('نام فیلد'),
+        initial: initial,
+        emptyMessage: loc('نام فیلد را بنویسید.'),
+        saveText: tr('confirm'),
+      );
 
   Future<bool> _confirmRemove(String name) async {
     final ok = await showDialog<bool>(
@@ -21803,9 +21961,12 @@ class _PayslipFieldsEditorState extends State<PayslipFieldsEditor> {
         .where((k) => !widget.exclude.contains(k) && prefs.hidden.contains(k) && (widget.controllers[k]?.text.isEmpty ?? true))
         .toList();
     final nameCtrl = TextEditingController();
+    var tried = false;
     final picked = await showDialog<String>(
       context: context,
-      builder: (ctx) => AlertDialog(
+      builder: (ctx) => StatefulBuilder(builder: (ctx, setLocal) {
+        final problem = nameCtrl.text.trim().isEmpty ? loc('نام فیلد را بنویسید.') : null;
+        return AlertDialog(
         title: Text(loc('افزودن فیلد')),
         content: SingleChildScrollView(
           child: Column(
@@ -21815,7 +21976,8 @@ class _PayslipFieldsEditorState extends State<PayslipFieldsEditor> {
               TextField(
                 controller: nameCtrl,
                 autofocus: hiddenKeys.isEmpty,
-                decoration: InputDecoration(labelText: loc('نام فیلد جدید (مثلاً حق مسکن)')),
+                decoration: InputDecoration(labelText: loc('نام فیلد جدید (مثلاً حق مسکن)'), errorText: missingText(tried, problem)),
+                onChanged: (_) => setLocal(() {}),
               ),
               if (hiddenKeys.isNotEmpty) ...[
                 const SizedBox(height: 16),
@@ -21834,9 +21996,13 @@ class _PayslipFieldsEditorState extends State<PayslipFieldsEditor> {
         ),
         actions: [
           TextButton(onPressed: () => Navigator.pop(ctx), child: Text(tr('cancel'))),
-          FilledButton(onPressed: () => Navigator.pop(ctx, 'new'), child: Text(tr('add'))),
+          FilledButton(
+            onPressed: () => problem == null ? Navigator.pop(ctx, 'new') : setLocal(() => tried = true),
+            child: Text(tr('add')),
+          ),
         ],
-      ),
+      );
+      }),
     );
     if (picked == null) return;
     if (picked.startsWith('builtin:')) {
@@ -22362,15 +22528,23 @@ class _TransactionEditorState extends State<TransactionEditor> {
     final qtyCtrl = TextEditingController(text: persianDigits(existing?.quantity?.toString() ?? '1'));
     final priceCtrl = TextEditingController(text: existing?.price == null ? '' : formatAmountInput(existing!.price!));
     final warrantyCtrl = TextEditingController(text: existing?.warrantyNote ?? '');
+    var tried = false;
     final added = await showDialog<bool>(
       context: context,
-      builder: (ctx) => AlertDialog(
+      builder: (ctx) => StatefulBuilder(builder: (ctx, setLocal) {
+        final problem = nameCtrl.text.trim().isEmpty ? loc('نام کالا را بنویسید.') : null;
+        return AlertDialog(
         title: Text(editIndex == null ? loc('افزودن کالا') : loc('ویرایش کالا')),
         content: SingleChildScrollView(
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              TextField(controller: nameCtrl, decoration: InputDecoration(labelText: tr('item_name')), autofocus: true),
+              TextField(
+                controller: nameCtrl,
+                decoration: InputDecoration(labelText: tr('item_name'), errorText: missingText(tried, problem)),
+                autofocus: true,
+                onChanged: (_) => setLocal(() {}),
+              ),
               const SizedBox(height: 8),
               TextField(controller: qtyCtrl, keyboardType: TextInputType.number, inputFormatters: const [DigitsInputFormatter()], decoration: InputDecoration(labelText: tr('quantity'))),
               const SizedBox(height: 8),
@@ -22386,9 +22560,13 @@ class _TransactionEditorState extends State<TransactionEditor> {
         ),
         actions: [
           TextButton(onPressed: () => Navigator.pop(ctx, false), child: Text(tr('cancel'))),
-          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: Text(editIndex == null ? loc('افزودن') : loc('ذخیره'))),
+          FilledButton(
+            onPressed: () => problem == null ? Navigator.pop(ctx, true) : setLocal(() => tried = true),
+            child: Text(editIndex == null ? loc('افزودن') : loc('ذخیره')),
+          ),
         ],
-      ),
+      );
+      }),
     );
     if (added != true || nameCtrl.text.trim().isEmpty) return;
     final entry = ReceiptItemEntry(
@@ -23006,21 +23184,16 @@ class _CategoryPickerState extends State<CategoryPicker> {
   }
 
   Future<void> _addCategory({Category? underParent}) async {
-    final ctrl = TextEditingController();
     final parentId = underParent?.id ?? (stack.isEmpty ? null : stack.last.id);
     final parentName = underParent?.name ?? (stack.isEmpty ? null : stack.last.name);
-    final name = await showDialog<String>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text(parentId == null ? loc('دسته‌بندی جدید') : locf('زیرمجموعه‌ی جدید در «{0}»', [parentName])),
-        content: TextField(controller: ctrl, decoration: InputDecoration(labelText: loc('نام دسته‌بندی')), autofocus: true),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx), child: Text(tr('cancel'))),
-          FilledButton(onPressed: () => Navigator.pop(ctx, ctrl.text.trim()), child: Text(tr('add'))),
-        ],
-      ),
+    final name = await askName(
+      context,
+      title: parentId == null ? loc('دسته‌بندی جدید') : locf('زیرمجموعه‌ی جدید در «{0}»', [parentName]),
+      label: loc('نام دسته‌بندی'),
+      emptyMessage: loc('نام دسته‌بندی را بنویسید.'),
+      saveText: tr('add'),
     );
-    if (name == null || name.isEmpty) return;
+    if (name == null) return;
     final duplicate = categories.any(
         (c) => c.parentId == parentId && c.type == widget.type && c.name.trim().toLowerCase() == name.trim().toLowerCase());
     if (duplicate) {
@@ -23155,19 +23328,14 @@ class _CategoryManagementScreenState extends State<CategoryManagementScreen> {
   }
 
   Future<void> _addCategory({String? parentId}) async {
-    final ctrl = TextEditingController();
-    final name = await showDialog<String>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text(parentId == null ? loc('دسته‌بندی جدید') : loc('زیرمجموعه‌ی جدید')),
-        content: TextField(controller: ctrl, decoration: InputDecoration(labelText: loc('نام دسته‌بندی')), autofocus: true),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx), child: Text(tr('cancel'))),
-          FilledButton(onPressed: () => Navigator.pop(ctx, ctrl.text.trim()), child: Text(tr('add'))),
-        ],
-      ),
+    final name = await askName(
+      context,
+      title: parentId == null ? loc('دسته‌بندی جدید') : loc('زیرمجموعه‌ی جدید'),
+      label: loc('نام دسته‌بندی'),
+      emptyMessage: loc('نام دسته‌بندی را بنویسید.'),
+      saveText: tr('add'),
     );
-    if (name == null || name.isEmpty) return;
+    if (name == null) return;
     final duplicate = categories
         .any((c) => c.parentId == parentId && c.type == selectedType && c.name.trim().toLowerCase() == name.trim().toLowerCase());
     if (duplicate) {
@@ -23196,19 +23364,14 @@ class _CategoryManagementScreenState extends State<CategoryManagementScreen> {
   }
 
   Future<void> _rename(Category c) async {
-    final ctrl = TextEditingController(text: c.name);
-    final name = await showDialog<String>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text(loc('تغییر نام دسته‌بندی')),
-        content: TextField(controller: ctrl, decoration: InputDecoration(labelText: loc('نام جدید')), autofocus: true),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx), child: Text(tr('cancel'))),
-          FilledButton(onPressed: () => Navigator.pop(ctx, ctrl.text.trim()), child: Text(tr('save'))),
-        ],
-      ),
+    final name = await askName(
+      context,
+      title: loc('تغییر نام دسته‌بندی'),
+      label: loc('نام جدید'),
+      initial: c.name,
+      emptyMessage: loc('نام دسته‌بندی را بنویسید.'),
     );
-    if (name == null || name.isEmpty) return;
+    if (name == null) return;
     final duplicate = categories.any(
         (x) => x.id != c.id && x.parentId == c.parentId && x.type == c.type && x.name.trim().toLowerCase() == name.trim().toLowerCase());
     if (duplicate) {
@@ -23426,6 +23589,7 @@ class _AccountManagementScreenState extends State<AccountManagementScreen> {
     // relationship, so no rate needs to be typed in for that swap).
     final currencyLocked = existing != null && !(existing.currency == 'IRR' || existing.currency == 'IRT');
     final rateCtrl = TextEditingController();
+    var tried = false;
     final result = await showDialog<Account>(
       context: context,
       builder: (ctx) => StatefulBuilder(builder: (ctx, setLocal) {
@@ -23440,7 +23604,15 @@ class _AccountManagementScreenState extends State<AccountManagementScreen> {
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                TextField(controller: nameCtrl, decoration: InputDecoration(labelText: loc('نام حساب')), autofocus: true),
+                TextField(
+                  controller: nameCtrl,
+                  decoration: InputDecoration(
+                    labelText: loc('نام حساب'),
+                    errorText: missingText(tried, nameCtrl.text.trim().isEmpty ? loc('نام حساب را بنویسید.') : null),
+                  ),
+                  autofocus: true,
+                  onChanged: (_) => setLocal(() {}),
+                ),
                 const SizedBox(height: 12),
                 DropdownButtonFormField<AccountType>(
                   initialValue: type,
@@ -23507,7 +23679,10 @@ class _AccountManagementScreenState extends State<AccountManagementScreen> {
             TextButton(onPressed: () => Navigator.pop(ctx), child: Text(tr('cancel'))),
             FilledButton(
               onPressed: () {
-                if (nameCtrl.text.trim().isEmpty) return;
+                if (nameCtrl.text.trim().isEmpty) {
+                  setLocal(() => tried = true);
+                  return;
+                }
                 final acc = Account(
                   id: existing?.id ?? 'a_${DateTime.now().microsecondsSinceEpoch}',
                   name: nameCtrl.text.trim(),
