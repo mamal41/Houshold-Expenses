@@ -72,4 +72,47 @@ void main() {
     expect(out.width, inInclusiveRange(200, 240 + dragSlop));
     expect(out.height, inInclusiveRange(640, 680 + dragSlop));
   });
+
+  test('the magnifier goes above the finger, or beside it when there is no room above', () {
+    const area = Size(400, 600);
+    expect(cropMagnifierCenter(const Offset(200, 400), area), const Offset(200, 285));
+    // Top corners: beside the finger, toward the middle, inside the area.
+    expect(cropMagnifierCenter(const Offset(60, 40), area), const Offset(175, 55));
+    expect(cropMagnifierCenter(const Offset(340, 40), area), const Offset(225, 55));
+    // Near a side: pushed in, still above.
+    expect(cropMagnifierCenter(const Offset(20, 300), area), const Offset(55, 185));
+    for (final at in const [Offset(200, 400), Offset(60, 40), Offset(340, 40), Offset(20, 300), Offset(200, 10)]) {
+      expect((cropMagnifierCenter(at, area) - at).distance, greaterThan(55), reason: '$at: not over the finger');
+    }
+  });
+
+  testWidgets('dragging a corner: the magnifier is wholly inside the editor, top corners too', (tester) async {
+    currentLanguage.value = AppLanguage.en;
+    tester.view.physicalSize = const Size(456, 856);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final bytes = Uint8List.fromList(img.encodePng(img.Image(width: 400, height: 800)));
+    await tester.pumpWidget(MaterialApp(home: ReceiptCropScreen(bytes: bytes, width: 400, height: 800, png: true)));
+    await tester.pump();
+    final photo = tester.getRect(find.byType(Image));
+    final editor = tester.getRect(find.ancestor(of: find.byType(Image), matching: find.byType(Stack)).first);
+    for (final (corner, inward, above) in [
+      (photo.topLeft, const Offset(2, 2), false),
+      (photo.topRight, const Offset(-2, 2), false),
+      (photo.bottomLeft, const Offset(2, -2), true),
+    ]) {
+      final finger = await tester.startGesture(corner + inward);
+      await finger.moveBy(Offset(0, above ? -30 : 30)); // past the touch slop
+      await tester.pump();
+      final lens = tester.getRect(find.byType(RawMagnifier));
+      final inside = editor.inflate(0.5);
+      expect(inside.contains(lens.topLeft) && inside.contains(lens.bottomRight), isTrue, reason: '$corner: $lens in $editor');
+      final focal = lens.center + tester.widget<RawMagnifier>(find.byType(RawMagnifier)).focalPointOffset;
+      expect((focal - lens.center).distance, greaterThan(lens.width / 2), reason: 'not over the finger');
+      expect(lens.center.dy < focal.dy, above, reason: above ? 'room above: above the finger' : 'top corner: beside it');
+      await finger.up();
+      await tester.pump();
+      expect(find.byType(RawMagnifier), findsNothing);
+    }
+  });
 }

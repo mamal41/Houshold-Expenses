@@ -6447,6 +6447,7 @@ class _ReceiptCropScreenState extends State<ReceiptCropScreen> {
   Uint8List? preview;
   bool busy = false;
   Offset? dragAt; // finger position on screen while dragging, for the magnifier
+  int? dragging; // the handle being dragged: edges 0-3, corners 4-7
 
   List<Offset> get _full => [
         Offset.zero,
@@ -6485,8 +6486,10 @@ class _ReceiptCropScreenState extends State<ReceiptCropScreen> {
     });
   }
 
-  Widget _handle({required Offset at, required double size, required void Function(Offset delta) onDrag}) {
+  Widget _handle({required int id, required Offset at, required double size, required void Function(Offset delta) onDrag}) {
     const touch = 48.0;
+    final active = dragging == id;
+    final scheme = Theme.of(context).colorScheme;
     return Positioned(
       left: at.dx - touch / 2,
       top: at.dy - touch / 2,
@@ -6494,22 +6497,27 @@ class _ReceiptCropScreenState extends State<ReceiptCropScreen> {
       height: touch,
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
-        onPanStart: (d) => setState(() => dragAt = at),
+        onPanStart: (d) => setState(() {
+          dragAt = at;
+          dragging = id;
+        }),
         onPanUpdate: (d) {
           onDrag(d.delta);
           setState(() => dragAt = (dragAt ?? at) + d.delta);
         },
-        onPanEnd: (_) => setState(() => dragAt = null),
-        onPanCancel: () => setState(() => dragAt = null),
+        onPanEnd: (_) => setState(() => dragAt = dragging = null),
+        onPanCancel: () => setState(() => dragAt = dragging = null),
         child: Center(
+          // While dragged, only its ring: the magnifier then shows the
+          // photo under it (the corner itself), not a disc.
           child: Container(
             width: size,
             height: size,
             decoration: BoxDecoration(
-              color: Theme.of(context).colorScheme.primary,
+              color: active ? null : scheme.primary,
               shape: BoxShape.circle,
-              border: Border.all(color: Colors.white, width: 2),
-              boxShadow: const [BoxShadow(color: Colors.black54, blurRadius: 4)],
+              border: Border.all(color: active ? scheme.primary : Colors.white, width: 2),
+              boxShadow: active ? null : const [BoxShadow(color: Colors.black54, blurRadius: 4)],
             ),
           ),
         ),
@@ -6538,25 +6546,33 @@ class _ReceiptCropScreenState extends State<ReceiptCropScreen> {
           Positioned.fill(child: IgnorePointer(child: CustomPaint(painter: _CropOverlayPainter(pts)))),
           for (var e = 0; e < 4; e++)
             _handle(
+              id: e,
               at: Offset.lerp(pts[e], pts[(e + 1) % 4], 0.5)!,
               size: 16,
               onDrag: (d) => _moveEdge(e, d / scale),
             ),
-          for (var i = 0; i < 4; i++) _handle(at: pts[i], size: 24, onDrag: (d) => _moveCorner(i, d / scale)),
-          if (dragAt != null)
-            Positioned(
-              left: dragAt!.dx - 55,
-              top: dragAt!.dy - 170,
-              child: const RawMagnifier(
-                size: Size(110, 110),
-                magnificationScale: 2.5,
-                focalPointOffset: Offset(0, 115),
-                decoration: MagnifierDecoration(shape: CircleBorder(side: BorderSide(color: Colors.white, width: 2))),
-              ),
-            ),
+          for (var i = 0; i < 4; i++) _handle(id: 4 + i, at: pts[i], size: 24, onDrag: (d) => _moveCorner(i, d / scale)),
+          if (dragAt != null) _magnifier(dragAt!, Size(c.maxWidth, c.maxHeight)),
         ],
       );
     });
+  }
+
+  /// The magnifier for a finger at [at], kept wholly inside the editor
+  /// (which clips what goes past it), see [cropMagnifierCenter].
+  Widget _magnifier(Offset at, Size area) {
+    const radius = 55.0;
+    final center = cropMagnifierCenter(at, area, radius: radius);
+    return Positioned(
+      left: center.dx - radius,
+      top: center.dy - radius,
+      child: RawMagnifier(
+        size: const Size(2 * radius, 2 * radius),
+        magnificationScale: 2.5,
+        focalPointOffset: at - center,
+        decoration: const MagnifierDecoration(shape: CircleBorder(side: BorderSide(color: Colors.white, width: 2))),
+      ),
+    );
   }
 
   @override
@@ -6657,6 +6673,20 @@ class _ReceiptCropScreenState extends State<ReceiptCropScreen> {
       ),
     );
   }
+}
+
+/// The center of the crop screen's magnifier (of [radius]) for a finger at
+/// [at] in an editor of [area]: above the finger, or - with no room above,
+/// as for the top corners, where it went under the title bar - beside it,
+/// toward the middle; always wholly inside the area, never over the finger.
+@visibleForTesting
+Offset cropMagnifierCenter(Offset at, Size area, {double radius = 55, double gap = 115}) {
+  var center = Offset(at.dx, at.dy - gap);
+  if (center.dy - radius < 0) center = Offset(at.dx < area.width / 2 ? at.dx + gap : at.dx - gap, at.dy);
+  return Offset(
+    center.dx.clamp(radius, max(radius, area.width - radius)),
+    center.dy.clamp(radius, max(radius, area.height - radius)),
+  );
 }
 
 /// Dims the photo outside the crop outline and draws the outline.

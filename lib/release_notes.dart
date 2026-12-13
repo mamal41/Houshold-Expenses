@@ -9,10 +9,13 @@ import 'main.dart';
 /// Raised with every Bazaar release that brings something to tell (with
 /// its notes added to [releaseNoteHistory]): after updating, the notes of
 /// every release not seen yet are shown once. A new install shows none.
-const kReleaseNotesVersion = 7;
+const kReleaseNotesVersion = 8;
 
 /// What each release brought, in short lines, the newest first.
 List<(int, List<(IconData, String)>)> releaseNoteHistory() => [
+      (8, [
+        (Icons.zoom_in, loc('برش تصویر رسید: ذره‌بین گوشه‌ها همیشه کامل دیده می‌شود (گوشه‌های بالا هم) و خودِ لبه‌ی رسید را نشان می‌دهد.')),
+      ]),
       (7, [
         (Icons.menu_book_outlined, loc('راهنمای کامل صفحه‌ها: در صفحه‌هایی که نمودار و نوار دارند (خانه، بودجه، پس‌انداز، گزارش، پرداخت‌های پیش‌رو، تقویم ماه، پیش‌بینی هزینه و ارزش خالص)، دکمه‌ی «i» کنار عنوان توضیح می‌دهد هر بخش چه نشان می‌دهد و چطور خوانده می‌شود.')),
         (Icons.error_outline, loc('اگر فیلد ضروری‌ای خالی بماند (مثلاً مبلغ هدف پس‌انداز)، با زدن «ذخیره» زیر همان فیلد پیغام می‌آید و پنجره بسته نمی‌شود.')),
