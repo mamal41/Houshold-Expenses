@@ -1197,6 +1197,10 @@ class ReceiptItemEntry {
   final DateTime? warrantyUntil; // for physical/durable goods, if inferable from the receipt
   final DateTime? returnUntil; // last day the item can be returned/exchanged
   final String? warrantyNote; // free-text terms, e.g. "۲ سال گارانتی شرکتی"
+  /// The day the item was taken back to the shop (null: kept), and the
+  /// refund transaction recorded for it then.
+  final DateTime? returnedOn;
+  final String? refundId;
   const ReceiptItemEntry({
     required this.name,
     this.quantity,
@@ -1204,7 +1208,11 @@ class ReceiptItemEntry {
     this.warrantyUntil,
     this.returnUntil,
     this.warrantyNote,
+    this.returnedOn,
+    this.refundId,
   });
+
+  bool get returned => returnedOn != null;
 
   ReceiptItemEntry scaled(double f) => ReceiptItemEntry(
         name: name,
@@ -1213,6 +1221,21 @@ class ReceiptItemEntry {
         warrantyUntil: warrantyUntil,
         returnUntil: returnUntil,
         warrantyNote: warrantyNote,
+        returnedOn: returnedOn,
+        refundId: refundId,
+      );
+
+  /// The same item, returned on [on] with its refund recorded as transaction
+  /// [refundId] - or, without [on], kept after all.
+  ReceiptItemEntry returnedAs({DateTime? on, String? refundId}) => ReceiptItemEntry(
+        name: name,
+        quantity: quantity,
+        price: price,
+        warrantyUntil: warrantyUntil,
+        returnUntil: returnUntil,
+        warrantyNote: warrantyNote,
+        returnedOn: on,
+        refundId: on == null ? null : refundId,
       );
 
   bool get hasWarrantyInfo => warrantyUntil != null || returnUntil != null || (warrantyNote?.isNotEmpty ?? false);
@@ -1224,6 +1247,9 @@ class ReceiptItemEntry {
         'warrantyUntil': warrantyUntil?.toIso8601String(),
         'returnUntil': returnUntil?.toIso8601String(),
         'warrantyNote': warrantyNote,
+        // Only on returned items, so the others are stored as before.
+        if (returnedOn != null) 'returnedOn': returnedOn!.toIso8601String(),
+        if (refundId != null) 'refundId': refundId,
       };
   factory ReceiptItemEntry.fromJson(Map<String, dynamic> j) => ReceiptItemEntry(
         name: j['name'] ?? '',
@@ -1232,6 +1258,8 @@ class ReceiptItemEntry {
         warrantyUntil: j['warrantyUntil'] != null ? DateTime.tryParse(j['warrantyUntil']) : null,
         returnUntil: j['returnUntil'] != null ? DateTime.tryParse(j['returnUntil']) : null,
         warrantyNote: j['warrantyNote'],
+        returnedOn: j['returnedOn'] != null ? DateTime.tryParse(j['returnedOn']) : null,
+        refundId: j['refundId'],
       );
 }
 
@@ -2449,7 +2477,7 @@ List<PlannedReminder> returnReminders(List<Transaction> tx, DateTime now) {
   for (final t in tx) {
     for (var i = 0; i < t.items.length; i++) {
       final until = t.items[i].returnUntil;
-      if (until == null) continue;
+      if (until == null || t.items[i].returned) continue;
       final day = DateTime(until.year, until.month, until.day);
       final when = DateTime(day.year, day.month, day.day - 2, 9);
       if (!when.isAfter(now)) continue;
@@ -3322,7 +3350,7 @@ Future<void> checkReturnDeadlines() async {
     for (var i = 0; i < t.items.length; i++) {
       final item = t.items[i];
       final until = item.returnUntil;
-      if (until == null) continue;
+      if (until == null || item.returned) continue;
       final untilDay = DateTime(until.year, until.month, until.day);
       final daysLeft = untilDay.difference(todayMidnight).inDays;
       if (daysLeft < 0 || daysLeft > 2) continue;
@@ -8063,6 +8091,7 @@ class DesktopTxRow extends StatelessWidget {
       if (badge != null) badge!,
       if (installment != null) installment else if (t.isRecurring) loc('تکرارشونده'),
       if (t.draft) loc('پیش‌نویس'),
+      if (t.items.any((it) => it.returned)) loc('کالای مرجوع‌شده'),
     ];
     return Opacity(
       opacity: dimmed ? 0.6 : 1,
@@ -8162,7 +8191,9 @@ String? txDetailTitle(Transaction t) {
 
 /// When a shop name takes the title's place, the item / note summary moves to
 /// the small line above it so nothing that was shown before disappears.
-String txExtraDetail(Transaction t) => ''; // merchant, when present, is shown alone as the title
+// The merchant, when present, is shown alone as the title; a purchase with
+// an item taken back says so.
+String txExtraDetail(Transaction t) => t.items.any((it) => it.returned) ? ' • ${loc('کالای مرجوع‌شده')}' : '';
 
 // ============================== Home screen ==============================
 
@@ -8657,7 +8688,7 @@ class _HomeScreenState extends State<HomeScreen> with RouteAware, SingleTickerPr
         for (final t in tx) {
           for (final it in t.items) {
             final until = it.returnUntil;
-            if (until == null) continue;
+            if (until == null || it.returned) continue;
             final left = _daysBetween(today, until);
             if (left < 0 || left > 7) continue;
             list.add((t: t, item: it.name.trim().isEmpty ? categoryName(t.categoryId) : it.name.trim(), daysLeft: left, until: until));
@@ -16687,7 +16718,7 @@ class _AllTransactionsScreenState extends State<AllTransactionsScreen> {
       if (draftFilter == 'exclude' && t.draft) return false;
       if (draftFilter == 'only' && !t.draft) return false;
       if (returnableFilter != null) {
-        final hasReturnable = t.items.any((it) => it.returnUntil != null);
+        final hasReturnable = t.items.any((it) => it.returnUntil != null && !it.returned);
         if (hasReturnable != returnableFilter) return false;
       }
       if (q.isNotEmpty) {
@@ -17024,11 +17055,17 @@ class _ItemSearchScreenState extends State<ItemSearchScreen> {
                               const SizedBox(height: 4),
                               Text(m.item.warrantyNote!, style: const TextStyle(fontSize: 12)),
                             ],
-                            if (m.item.warrantyUntil != null || m.item.returnUntil != null) ...[
+                            if (m.item.warrantyUntil != null || m.item.returnUntil != null || m.item.returned) ...[
                               const SizedBox(height: 4),
                               Wrap(
                                 spacing: 6,
                                 children: [
+                                  if (m.item.returned)
+                                    Chip(
+                                      label: Text(locf('مرجوع شد: {0}', [formatDate(m.item.returnedOn!)]), style: const TextStyle(fontSize: 11)),
+                                      visualDensity: VisualDensity.compact,
+                                      backgroundColor: Colors.green.shade50,
+                                    ),
                                   if (m.item.warrantyUntil != null)
                                     Chip(
                                       label: Text(locf('گارانتی تا {0}', [(formatDate(m.item.warrantyUntil!))]),
@@ -17036,7 +17073,7 @@ class _ItemSearchScreenState extends State<ItemSearchScreen> {
                                       visualDensity: VisualDensity.compact,
                                       backgroundColor: Colors.blue.shade50,
                                     ),
-                                  if (m.item.returnUntil != null)
+                                  if (m.item.returnUntil != null && !m.item.returned)
                                     Chip(
                                       label: Text(locf('مرجوعی تا {0}', [(formatDate(m.item.returnUntil!))]),
                                           style: const TextStyle(fontSize: 11)),
@@ -20630,6 +20667,8 @@ class _ReceiptReviewScreenState extends State<ReceiptReviewScreen> {
       warrantyUntil: existing?.warrantyUntil,
       returnUntil: existing?.returnUntil,
       warrantyNote: warrantyCtrl.text.trim().isEmpty ? null : warrantyCtrl.text.trim(),
+      returnedOn: existing?.returnedOn,
+      refundId: existing?.refundId,
     );
     setState(() {
       if (editIndex != null) {
@@ -21587,11 +21626,26 @@ class _ReceiptThumbnailState extends State<ReceiptThumbnail> {
   }
 }
 
-class TransactionDetailScreen extends StatelessWidget {
+class TransactionDetailScreen extends StatefulWidget {
   final Transaction t;
   final List<Category> categories;
   final List<Account> accounts;
   const TransactionDetailScreen({required this.t, required this.categories, required this.accounts, super.key});
+  @override
+  State<TransactionDetailScreen> createState() => _TransactionDetailScreenState();
+}
+
+class _TransactionDetailScreenState extends State<TransactionDetailScreen> {
+  /// The transaction shown; its items change when one is returned here.
+  late Transaction t = widget.t;
+
+  /// Set once an item was returned here (or its return undone): that is
+  /// saved already, and the transaction goes back to the list on leaving,
+  /// so the list reloads with the refund in it.
+  bool _changed = false;
+
+  List<Category> get categories => widget.categories;
+  List<Account> get accounts => widget.accounts;
 
   String get _categoryName {
     final m = categories.where((c) => c.id == t.categoryId).toList();
@@ -21628,6 +21682,182 @@ class TransactionDetailScreen extends StatelessWidget {
     Navigator.pop(context, updated);
   }
 
+  /// Whether this transaction's items can be taken back here: a confirmed
+  /// purchase (not an income, a transfer or a draft).
+  bool get _canReturn => t.type == TxType.expense && !t.draft && !t.categoryId.startsWith('_transfer');
+
+  /// What came back for a returned item: its refund, or else its price.
+  double _refundOf(ReceiptItemEntry it) =>
+      (it.refundId == null ? null : Store.savedTransaction(it.refundId!))?.amount ?? it.price ?? 0;
+
+  /// This transaction as saved now (for a payment shown from a series, the
+  /// series itself).
+  Future<Transaction> _latest() async => (await Store.loadTransactions()).where((x) => x.id == t.id).firstOrNull ?? _stored;
+
+  /// Takes item [index] back to the shop: asks how much comes back (its
+  /// price to start with), records that as a refund (income, «بازگشت وجه»)
+  /// on this purchase's account today, with the item's name in its note,
+  /// and marks the item returned in this purchase.
+  Future<void> _returnItem(int index) async {
+    final base = await _latest();
+    if (!mounted || index >= base.items.length) return;
+    final item = base.items[index];
+    final account = accounts.where((a) => a.id == base.accountId).firstOrNull;
+    final currency = account?.currency ?? _currency;
+    final ctrl = TextEditingController(text: (item.price ?? 0) > 0 ? formatAmountInput(item.price!) : '');
+    var tried = false;
+    final amount = await showDialog<double>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(builder: (ctx, setLocal) {
+        final emptyMessage = loc('مبلغی را که پس می‌گیرید وارد کنید.');
+        final problem = amountProblem(ctrl.text, emptyMessage);
+        void save() {
+          // What is typed now (a tap can come before the box redraws).
+          if (amountProblem(ctrl.text, emptyMessage) != null) {
+            setLocal(() => tried = true);
+            return;
+          }
+          Navigator.pop(ctx, parseAmount(ctrl.text));
+        }
+
+        return AlertDialog(
+          title: Text(locf('مرجوع کردن «{0}»', [item.name])),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(locf('این مبلغ با یک تراکنش «بازگشت وجه» به حساب «{0}» برمی‌گردد و کالا در همین خرید «مرجوع شده» علامت می‌خورد.',
+                  [account?.name ?? _accountName])),
+              const SizedBox(height: 12),
+              TextField(
+                controller: ctrl,
+                autofocus: true,
+                keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                inputFormatters: const [AmountInputFormatter()],
+                decoration: InputDecoration(
+                  labelText: locf('مبلغ برگشتی ({0})', [currencyLabel(currency)]),
+                  errorText: missingText(tried, problem),
+                ),
+                onChanged: (_) => setLocal(() {}),
+                onSubmitted: (_) => save(),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx), child: Text(tr('cancel'))),
+            FilledButton(onPressed: save, child: Text(loc('مرجوع کن'))),
+          ],
+        );
+      }),
+    );
+    if (amount == null || !mounted) return;
+    final today = DateUtils.dateOnly(DateTime.now());
+    final shop = base.merchant.trim();
+    final refund = Transaction(
+      id: 'refund_${DateTime.now().microsecondsSinceEpoch}',
+      type: TxType.income,
+      amount: amount,
+      categoryId: categories.any((c) => c.id == 'i_refund') ? 'i_refund' : '_uncategorized_',
+      accountId: base.accountId,
+      date: today,
+      merchant: shop,
+      note: locf('مرجوعی «{0}» از خرید {1}', [item.name, formatDate(base.date)]) + (shop.isEmpty ? '' : locf(' در «{0}»', [shop])),
+    );
+    final items = [for (var i = 0; i < base.items.length; i++) i == index ? item.returnedAs(on: today, refundId: refund.id) : base.items[i]];
+    await Store.upsertTransaction(refund);
+    await Store.upsertTransaction(base.copyWith(items: items));
+    if (!mounted) return;
+    setState(() {
+      t = t.copyWith(items: items);
+      _changed = true;
+    });
+    ScaffoldMessenger.of(context)
+      ..clearSnackBars()
+      ..showSnackBar(SnackBar(
+        content: Text(locf('«{0}» مرجوع شد و {1} به حساب «{2}» برگشت.', [item.name, ltr(formatMoney(amount, currency)), account?.name ?? _accountName])),
+      ));
+  }
+
+  /// Keeps item [index] after all: its refund is deleted and it counts as
+  /// bought again.
+  Future<void> _undoReturn(int index) async {
+    final base = await _latest();
+    if (!mounted || index >= base.items.length) return;
+    final item = base.items[index];
+    final refund = item.refundId == null ? null : Store.savedTransaction(item.refundId!);
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(loc('لغو مرجوعی؟')),
+        content: Text(refund == null
+            ? locf('«{0}» دوباره جزو این خرید حساب می‌شود.', [item.name])
+            : locf('تراکنش بازگشت وجه ({0}) حذف می‌شود و «{1}» دوباره جزو این خرید حساب می‌شود.', [ltr(formatMoney(refund.amount, _currency)), item.name])),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: Text(tr('cancel'))),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: Text(loc('لغو مرجوعی'))),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    if (refund != null) await Store.deleteTransaction(refund.id);
+    final items = [for (var i = 0; i < base.items.length; i++) i == index ? item.returnedAs() : base.items[i]];
+    await Store.upsertTransaction(base.copyWith(items: items));
+    if (!mounted) return;
+    setState(() {
+      t = t.copyWith(items: items);
+      _changed = true;
+    });
+  }
+
+  Widget _itemCard(BuildContext context, int index) {
+    final it = t.items[index];
+    final scheme = Theme.of(context).colorScheme;
+    const small = TextStyle(fontSize: 11);
+    return Card(
+      child: ListTile(
+        dense: true,
+        title: Text(
+          it.name,
+          style: it.returned ? TextStyle(decoration: TextDecoration.lineThrough, color: scheme.onSurfaceVariant) : null,
+        ),
+        subtitle: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              '${it.quantity != null ? '${loc('تعداد')}: ${ltr(persianDigits(it.quantity!.toStringAsFixed(it.quantity! % 1 == 0 ? 0 : 2)))}' : ''}'
+              '${it.quantity != null && it.price != null ? ' • ' : ''}'
+              '${it.price != null ? ltr(formatMoney(it.price!, _currency)) : ''}',
+            ),
+            if (it.returned)
+              Text(
+                locf('مرجوع شد: {0}، بازگشت وجه: {1}', [formatDate(it.returnedOn!), ltr(formatMoney(_refundOf(it), _currency))]),
+                style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: ChartColors.of(context).goodText),
+              ),
+            if (!it.returned && it.returnUntil != null) Text(locf('مرجوعی تا {0}', [formatDate(it.returnUntil!)]), style: small),
+            if (it.warrantyUntil != null) Text(locf('گارانتی تا {0}', [formatDate(it.warrantyUntil!)]), style: small),
+            if (it.warrantyNote != null) Text(it.warrantyNote!, style: small),
+            if (_canReturn)
+              Align(
+                alignment: AlignmentDirectional.centerEnd,
+                child: it.returned
+                    ? TextButton.icon(
+                        onPressed: () => _undoReturn(index),
+                        icon: const Icon(Icons.undo, size: 18),
+                        label: Text(loc('لغو مرجوعی')),
+                      )
+                    : OutlinedButton.icon(
+                        onPressed: () => _returnItem(index),
+                        icon: const Icon(Icons.assignment_return_outlined, size: 18),
+                        label: Text(loc('مرجوع کردن')),
+                        style: OutlinedButton.styleFrom(visualDensity: VisualDensity.compact),
+                      ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
   Widget _row(BuildContext context, String label, String value) {
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 6),
@@ -21645,6 +21875,17 @@ class TransactionDetailScreen extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    return PopScope(
+      canPop: !_changed,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) Navigator.pop(context, _stored);
+      },
+      child: _page(context),
+    );
+  }
+
+  Widget _page(BuildContext context) {
+    final returned = t.items.where((it) => it.returned).toList();
     return Scaffold(
       appBar: AppBar(
         title: Text(loc('جزئیات تراکنش')),
@@ -21714,6 +21955,12 @@ class TransactionDetailScreen extends StatelessWidget {
                   _row(context, loc('حساب'), _accountName),
                   const Divider(height: 1),
                   _row(context, loc('تاریخ'), formatDate(t.date)),
+                  if (returned.isNotEmpty) ...[
+                    const Divider(height: 1),
+                    _row(context, loc('کالای مرجوع‌شده'), [
+                      for (final it in returned) locf('{0}: {1}', [it.name, ltr(formatMoney(_refundOf(it), _currency))]),
+                    ].join('\n')),
+                  ],
                   if (t.note.trim().isNotEmpty) ...[
                     const Divider(height: 1),
                     _row(context, loc('توضیحات'), shownNote(t.note)),
@@ -21769,27 +22016,7 @@ class TransactionDetailScreen extends StatelessWidget {
             const SizedBox(height: 16),
             Text(loc('اقلام'), style: Theme.of(context).textTheme.titleSmall),
             const SizedBox(height: 8),
-            ...t.items.map((it) => Card(
-                  child: ListTile(
-                    dense: true,
-                    title: Text(it.name),
-                    subtitle: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          '${it.quantity != null ? '${loc('تعداد')}: ${ltr(persianDigits(it.quantity!.toStringAsFixed(it.quantity! % 1 == 0 ? 0 : 2)))}' : ''}'
-                          '${it.quantity != null && it.price != null ? ' • ' : ''}'
-                          '${it.price != null ? ltr(formatMoney(it.price!, _currency)) : ''}',
-                        ),
-                        if (it.returnUntil != null)
-                          Text(locf('مرجوعی تا {0}', [formatDate(it.returnUntil!)]), style: const TextStyle(fontSize: 11)),
-                        if (it.warrantyUntil != null)
-                          Text(locf('گارانتی تا {0}', [formatDate(it.warrantyUntil!)]), style: const TextStyle(fontSize: 11)),
-                        if (it.warrantyNote != null) Text(it.warrantyNote!, style: const TextStyle(fontSize: 11)),
-                      ],
-                    ),
-                  ),
-                )),
+            for (var i = 0; i < t.items.length; i++) _itemCard(context, i),
           ],
           if (t.imagePath != null && File(t.imagePath!).existsSync()) ...[
             const SizedBox(height: 16),
@@ -22606,6 +22833,8 @@ class _TransactionEditorState extends State<TransactionEditor> {
       warrantyUntil: existing?.warrantyUntil,
       returnUntil: existing?.returnUntil,
       warrantyNote: warrantyCtrl.text.trim().isEmpty ? null : warrantyCtrl.text.trim(),
+      returnedOn: existing?.returnedOn,
+      refundId: existing?.refundId,
     );
     setState(() {
       if (editIndex != null) {

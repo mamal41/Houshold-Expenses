@@ -9,10 +9,13 @@ import 'main.dart';
 /// Raised with every Bazaar release that brings something to tell (with
 /// its notes added to [releaseNoteHistory]): after updating, the notes of
 /// every release not seen yet are shown once. A new install shows none.
-const kReleaseNotesVersion = 8;
+const kReleaseNotesVersion = 9;
 
 /// What each release brought, in short lines, the newest first.
 List<(int, List<(IconData, String)>)> releaseNoteHistory() => [
+      (9, [
+        (Icons.assignment_return_outlined, loc('مرجوع کردن کالا: در جزئیات هر خرید، کنار هر کالا دکمه‌ی «مرجوع کردن» هست. مبلغش با یک تراکنش «بازگشت وجه» به همان حساب برمی‌گردد و کالا در خرید «مرجوع شده» علامت می‌خورد.')),
+      ]),
       (8, [
         (Icons.zoom_in, loc('برش تصویر رسید: ذره‌بین گوشه‌ها همیشه کامل دیده می‌شود (گوشه‌های بالا هم) و خودِ لبه‌ی رسید را نشان می‌دهد.')),
       ]),
