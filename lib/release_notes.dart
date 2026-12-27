@@ -9,10 +9,14 @@ import 'main.dart';
 /// Raised with every Bazaar release that brings something to tell (with
 /// its notes added to [releaseNoteHistory]): after updating, the notes of
 /// every release not seen yet are shown once. A new install shows none.
-const kReleaseNotesVersion = 9;
+const kReleaseNotesVersion = 10;
 
 /// What each release brought, in short lines, the newest first.
 List<(int, List<(IconData, String)>)> releaseNoteHistory() => [
+      (10, [
+        (Icons.currency_exchange, loc('حساب‌هایی با واحد پول دیگر (مثلاً ریال) حالا همه‌جا حساب می‌شوند: در گزارش، نمودارها، بودجه و پیش‌بینی، هر تراکنش با نرخ آخرین انتقال پیش از آن به واحد حساب اصلی تبدیل می‌شود.')),
+        (Icons.swap_horiz, loc('در فهرست تراکنش‌ها زیر مبلغ ارزی، معادلش به واحد حساب اصلی هم هست. در جزئیات تراکنش، نرخ و انتقالی که از آن آمده دیده می‌شود و با زدن نرخ، همان انتقال باز می‌شود.')),
+      ]),
       (9, [
         (Icons.assignment_return_outlined, loc('مرجوع کردن کالا: در جزئیات هر خرید، کنار هر کالا دکمه‌ی «مرجوع کردن» هست. مبلغش با یک تراکنش «بازگشت وجه» به همان حساب برمی‌گردد و کالا در خرید «مرجوع شده» علامت می‌خورد.')),
       ]),

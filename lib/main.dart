@@ -28,6 +28,7 @@ import 'package:share_plus/share_plus.dart';
 import 'package:image/image.dart' as img;
 import 'assistant.dart';
 import 'category_filter.dart';
+import 'currency_rates.dart';
 import 'menu_tabs.dart';
 import 'page_guides.dart';
 import 'release_notes.dart';
@@ -40,6 +41,7 @@ import 'updater.dart';
 export 'assistant.dart';
 export 'assistant_data.dart';
 export 'category_filter.dart';
+export 'currency_rates.dart';
 export 'menu_tabs.dart';
 export 'page_guides.dart';
 export 'release_notes.dart';
@@ -1165,7 +1167,7 @@ Future<Account?> editDayRate(BuildContext context, Account a, String mainCurrenc
           ),
           const SizedBox(height: 8),
           Text(
-            locf('فقط برای نمایش موجودی کل به {0} استفاده می‌شود؛ مبلغ تراکنش‌ها تغییری نمی‌کند.', [(currencyLabel(mainCurrency))]),
+            locf('تا وقتی بین این حساب و حساب اصلی انتقالی ثبت نشده، مبلغ‌ها با این نرخ به {0} تبدیل می‌شوند؛ خود مبلغ تراکنش‌ها تغییری نمی‌کند.', [(currencyLabel(mainCurrency))]),
             style: TextStyle(fontSize: 11, color: Colors.grey.shade600),
           ),
         ],
@@ -3171,12 +3173,34 @@ List<Transaction> happenedInMonth(List<Transaction> confirmed, CalendarMonth m) 
   ];
 }
 
-/// [t]'s amount in the main account's currency (other currencies at their
-/// account's day rate), so goals can count every account.
-double amountInMain(Transaction t, List<Account> accounts) {
-  final a = accounts.where((a) => a.id == t.accountId).firstOrNull;
-  if (a == null || a.currency == mainCurrencyOf(accounts)) return t.amount;
-  return t.amount * a.exchangeRateToMain;
+/// [t]'s amount in the main account's currency: another currency at the rate
+/// of the latest transfer between it and the main one on or before [t]'s day
+/// (see [CurrencyRates]); 0 when that rate isn't known.
+double amountInMain(Transaction t, List<Account> accounts) => CurrencyRates.of(accounts).toMain(t) ?? 0;
+
+/// Opens the transfer a rate comes from (see [CurrencyRates]), to check it or
+/// fix it there; an edit or a delete made there is saved. True when
+/// something changed.
+Future<bool> openRateTransfer(BuildContext context, String transferId) async {
+  final transfer = (await Store.loadTransactions()).where((t) => t.id == transferId).firstOrNull;
+  if (transfer == null || !context.mounted) return false;
+  final categories = await Store.loadCategories();
+  final accounts = await Store.loadAccounts();
+  if (!context.mounted) return false;
+  final result = await Navigator.push<Object>(
+    context,
+    MaterialPageRoute(builder: (_) => TransactionDetailScreen(t: transfer, categories: categories, accounts: accounts)),
+  );
+  if (result is Transaction) {
+    await Store.upsertTransaction(result);
+    return true;
+  }
+  if (result is DeleteTransactionSignal) {
+    await NotificationService.instance.cancelForTransaction(result.id);
+    await Store.deleteTransaction(result.id);
+    return true;
+  }
+  return false;
 }
 
 /// Top-level ancestor id of category [id].
@@ -3806,6 +3830,9 @@ class Store {
   static List<Transaction>? _txCache;
   static List<Transaction>? _byIdSource;
   static Map<String, Transaction> _byId = {};
+
+  /// The transactions last loaded or saved (null before the first load).
+  static List<Transaction>? get cachedTransactions => _txCache;
 
   /// The saved transaction with [id], from what was last loaded or saved.
   static Transaction? savedTransaction(String id) {
@@ -8077,8 +8104,12 @@ class DesktopTxRow extends StatelessWidget {
     this.dimmed = false,
     this.badge,
     this.onTap,
+    this.equivalent,
     super.key,
   });
+
+  /// About how much the amount is in the main currency (another currency).
+  final String? equivalent;
 
   @override
   Widget build(BuildContext context) {
@@ -8125,10 +8156,16 @@ class DesktopTxRow extends StatelessWidget {
               if (showAccount) SizedBox(width: 130, child: Text(account, maxLines: 1, overflow: TextOverflow.ellipsis, style: muted)),
               SizedBox(
                 width: 150,
-                child: Text(
-                  ltr(income ? '+' : '-') + formatMoney(t.amount, currency),
-                  textAlign: TextAlign.end,
-                  style: TextStyle(fontWeight: FontWeight.w600, fontSize: 13.5, color: income ? Colors.green.shade700 : Colors.red.shade700),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  children: [
+                    Text(
+                      ltr(income ? '+' : '-') + formatMoney(t.amount, currency),
+                      textAlign: TextAlign.end,
+                      style: TextStyle(fontWeight: FontWeight.w600, fontSize: 13.5, color: income ? Colors.green.shade700 : Colors.red.shade700),
+                    ),
+                    if (equivalent != null) Text(equivalent!, textAlign: TextAlign.end, style: muted.copyWith(fontSize: 11)),
+                  ],
                 ),
               ),
             ],
@@ -8546,8 +8583,9 @@ class _HomeScreenState extends State<HomeScreen> with RouteAware, SingleTickerPr
   }
 
   /// Every account's balance converted into the main account's currency
-  /// (using each account's own exchange rate), added into a single number -
-  /// only meaningful when more than one currency is actually in use.
+  /// (at today's rate, see [CurrencyRates]; an account whose rate isn't known
+  /// is left out), added into a single number - only meaningful when more
+  /// than one currency is actually in use.
   double get _combinedBalanceInMainCurrency {
     final byAccount = <String, double>{};
     for (final a in _viewAccounts) {
@@ -8558,9 +8596,10 @@ class _HomeScreenState extends State<HomeScreen> with RouteAware, SingleTickerPr
       if (t.date.isAfter(today)) continue;
       byAccount[t.accountId] = (byAccount[t.accountId] ?? 0) + (t.type == TxType.income ? t.amount : -t.amount);
     }
+    final rates = CurrencyRates.of(accounts);
     var total = 0.0;
     for (final a in _viewAccounts) {
-      total += (byAccount[a.id] ?? 0) * a.exchangeRateToMain;
+      total += rates.amountToMain(byAccount[a.id] ?? 0, a.id, today) ?? 0;
     }
     return total;
   }
@@ -8604,9 +8643,10 @@ class _HomeScreenState extends State<HomeScreen> with RouteAware, SingleTickerPr
       if (v != 0) byCurrency[a.currency] = (byCurrency[a.currency] ?? 0) + v;
     }
     if (byCurrency.length <= 1) return byCurrency;
+    final rates = CurrencyRates.of(accounts);
     var total = 0.0;
     for (final a in _viewAccounts) {
-      total += (byAccount[a.id] ?? 0) * a.exchangeRateToMain;
+      total += rates.amountToMain(byAccount[a.id] ?? 0, a.id, today) ?? 0;
     }
     return {mainCurrencyOf(accounts): total};
   }
@@ -8616,7 +8656,12 @@ class _HomeScreenState extends State<HomeScreen> with RouteAware, SingleTickerPr
   /// The currency the dashboard cards add up in: the chosen account's, or
   /// the main account's (other currencies converted at their day rate).
   String get _dashCurrency => dashboardAccountFilter != null ? currencyOf(dashboardAccountFilter!) : mainCurrencyOf(accounts);
-  double _dashAmount(Transaction t) => dashboardAccountFilter != null ? t.amount : amountInMain(t, accounts);
+  double _dashAmount(Transaction t) => _dashAmountOrNull(t) ?? 0;
+
+  /// [t]'s amount as the dashboard adds it up (see [_dashCurrency]); null for
+  /// an account in another currency whose rate isn't known.
+  double? _dashAmountOrNull(Transaction t) =>
+      dashboardAccountFilter != null ? t.amount : CurrencyRates.of(accounts).toMain(t);
 
   static DateTime _dayOf(DateTime d) => DateTime(d.year, d.month, d.day);
   static int _daysBetween(DateTime from, DateTime to) => (_dayOf(to).difference(_dayOf(from)).inHours / 24).round();
@@ -8947,8 +8992,11 @@ class _HomeScreenState extends State<HomeScreen> with RouteAware, SingleTickerPr
                       leading: Icon(e.isReal ? Icons.event_outlined : Icons.repeat, size: 20),
                       title: Text(e.t.merchant.trim().isNotEmpty ? e.t.merchant.trim() : categoryName(e.t.categoryId)),
                       subtitle: Text(formatDate(e.date)),
-                      trailing: Text(
-                        ltr(e.t.type == TxType.income ? '+' : '-') + formatMoney(e.t.amount, currencyOf(e.t.accountId)),
+                      trailing: TxAmount(
+                        t: e.t,
+                        accounts: accounts,
+                        on: e.date,
+                        text: ltr(e.t.type == TxType.income ? '+' : '-') + formatMoney(e.t.amount, currencyOf(e.t.accountId)),
                         style: TextStyle(color: e.t.type == TxType.income ? Colors.green.shade700 : Colors.red.shade700),
                       ),
                     ),
@@ -8973,31 +9021,41 @@ class _HomeScreenState extends State<HomeScreen> with RouteAware, SingleTickerPr
         ),
       );
 
-  /// One line per account in another currency than the main one, showing
-  /// the day rate used for the combined total and how old it is - tap to
-  /// update it (the rate moves often, e.g. Euro to Toman).
+  /// One line per other currency in use, showing the rate the combined total
+  /// uses: the latest transfer's (tap: that transfer, to check or fix it),
+  /// the day rate typed in for an account without transfers (tap: change
+  /// it), or that it isn't known (tap: set it).
   List<Widget> _dayRateLines() {
     final mainCur = mainCurrencyOf(accounts);
+    final rates = CurrencyRates.of(accounts);
     final now = DateTime.now();
     final shown = <String>{};
     final lines = <Widget>[];
     for (final a in accounts) {
       if (a.currency == mainCur || !shown.add(a.currency)) continue;
-      final notSet = a.rateUpdatedAt == null && a.exchangeRateToMain == 1.0;
+      final use = rates.rateFor(a.id, now);
+      if (use != null && use.fixed) continue;
+      final point = use?.point;
       final age = a.rateUpdatedAt == null ? null : now.difference(a.rateUpdatedAt!).inDays;
-      final stale = age != null && age > 7;
+      final warn = use == null || (point == null && age != null && age > 7);
       final String text;
-      if (notSet) {
-        text = locf('نرخ روز {0} تنظیم نشده (جمع کل دقیق نیست) - برای تنظیم بزن', [(currencyLabel(a.currency))]);
+      if (use == null) {
+        text = locf('نرخ {0} معلوم نیست؛ تراکنش‌هایش در جمع‌ها نیامده‌اند - برای تنظیم بزن', [currencyLabel(a.currency)]);
+      } else if (point != null) {
+        text = locf('نرخ: {0} • از انتقال {1}', [rates.rateLabel(a.currency, use.perMain), formatDate(point.day)]) +
+            (use.approximate ? loc(' (تقریبی)') : '');
       } else {
         final when = age == null ? '' : (age == 0 ? loc(' • امروز') : locf(' • {0} روز پیش', [(persianDigits('$age'))]));
-        text = locf('نرخ روز: {0}{1}{2}', [(dayRateText(a, mainCur)), when, (stale ? loc(' (به‌روز نیست)') : '')]);
+        text = locf('نرخ روز: {0}{1}{2}', [(dayRateText(a, mainCur)), when, (warn ? loc(' (به‌روز نیست)') : '')]);
       }
       lines.add(InkWell(
         onTap: () async {
-          final updated = await editDayRate(context, a, mainCur);
-          if (updated == null || !mounted) return;
+          final changed = point != null
+              ? await openRateTransfer(context, point.transferId)
+              : await editDayRate(context, a, mainCur) != null;
+          if (!changed || !mounted) return;
           accounts = await Store.loadAccounts();
+          await _reloadTx();
           _memo.clear();
           if (mounted) setState(() {});
         },
@@ -9005,15 +9063,12 @@ class _HomeScreenState extends State<HomeScreen> with RouteAware, SingleTickerPr
           padding: const EdgeInsets.only(top: 4),
           child: Row(
             children: [
-              Icon(Icons.currency_exchange, size: 14, color: notSet || stale ? Colors.orange.shade800 : Colors.grey.shade600),
+              Icon(Icons.currency_exchange, size: 14, color: warn ? Colors.orange.shade800 : Colors.grey.shade600),
               const SizedBox(width: 6),
               Expanded(
-                child: Text(
-                  text,
-                  style: TextStyle(fontSize: 12, color: notSet || stale ? Colors.orange.shade800 : Colors.grey.shade600),
-                ),
+                child: Text(text, style: TextStyle(fontSize: 12, color: warn ? Colors.orange.shade800 : Colors.grey.shade600)),
               ),
-              Icon(Icons.edit_outlined, size: 14, color: Colors.grey.shade500),
+              Icon(point != null ? Icons.chevron_left : Icons.edit_outlined, size: 14, color: Colors.grey.shade500),
             ],
           ),
         ),
@@ -9038,12 +9093,16 @@ class _HomeScreenState extends State<HomeScreen> with RouteAware, SingleTickerPr
       // Money moved between the person's own accounts is neither income
       // nor expense.
       if (t.categoryId.startsWith('_transfer')) continue;
-      final cur = currencyOf(t.accountId);
+      // In the main currency (other currencies at their transfers' rate),
+      // or, with one account chosen, in its own.
+      final cur = primaryCurrency;
+      final amount = _dashAmountOrNull(t);
+      if (amount == null) continue;
       map.putIfAbsent(cur, () => {'income': 0, 'expense': 0});
       if (t.type == TxType.income) {
-        map[cur]!['income'] = map[cur]!['income']! + t.amount;
+        map[cur]!['income'] = map[cur]!['income']! + amount;
       } else {
-        map[cur]!['expense'] = map[cur]!['expense']! + t.amount;
+        map[cur]!['expense'] = map[cur]!['expense']! + amount;
       }
     }
     return map;
@@ -9061,12 +9120,16 @@ class _HomeScreenState extends State<HomeScreen> with RouteAware, SingleTickerPr
     final now = DateTime.now();
     final today = DateTime(now.year, now.month, now.day);
     final month = calendarMonthOf(today);
-    return _effectiveTx.where((t) {
-      if (t.type != TxType.expense || t.categoryId.startsWith('_transfer')) return false;
-      if (dashboardAccountFilter != null ? t.accountId != dashboardAccountFilter : currencyOf(t.accountId) != primaryCurrency) return false;
-      if (t.date.isAfter(today)) return false;
-      return !t.date.isBefore(month.start);
-    }).toList();
+    return [
+      for (final t in _effectiveTx)
+        if (t.type == TxType.expense &&
+            !t.categoryId.startsWith('_transfer') &&
+            (dashboardAccountFilter == null || t.accountId == dashboardAccountFilter) &&
+            !t.date.isAfter(today) &&
+            !t.date.isBefore(month.start))
+          // The charts add up amounts: other currencies' in the main one.
+          if (_dashAmountOrNull(t) case final amount?) amount == t.amount ? t : t.copyWith(amount: amount),
+    ];
   }
 
   /// Income and expense totals (in [primaryCurrency]) for each of the last
@@ -9080,15 +9143,17 @@ class _HomeScreenState extends State<HomeScreen> with RouteAware, SingleTickerPr
       final cm = calendarMonthOf(today, -i);
       var income = 0.0, expense = 0.0;
       for (final t in _effectiveTx) {
-        if (dashboardAccountFilter != null ? t.accountId != dashboardAccountFilter : currencyOf(t.accountId) != primaryCurrency) continue;
+        if (dashboardAccountFilter != null && t.accountId != dashboardAccountFilter) continue;
         if (t.date.isAfter(today)) continue;
         // Money moved between own accounts is neither income nor expense.
         if (t.categoryId.startsWith('_transfer')) continue;
         if (!t.date.isBefore(cm.start) && !t.date.isAfter(cm.end)) {
+          final amount = _dashAmountOrNull(t);
+          if (amount == null) continue;
           if (t.type == TxType.income) {
-            income += t.amount;
+            income += amount;
           } else {
-            expense += t.amount;
+            expense += amount;
           }
         }
       }
@@ -10170,8 +10235,10 @@ class _DraftsScreenState extends State<DraftsScreen> {
                 maxLines: 2,
                 overflow: TextOverflow.ellipsis,
               ),
-              trailing: Text(
-                ltr(t.type == TxType.income ? '+' : '-') + formatMoney(t.amount, currencyOf(t.accountId)),
+              trailing: TxAmount(
+                t: t,
+                accounts: accounts,
+                text: ltr(t.type == TxType.income ? '+' : '-') + formatMoney(t.amount, currencyOf(t.accountId)),
                 style: TextStyle(
                   fontWeight: FontWeight.bold,
                   color: t.type == TxType.income ? Colors.green.shade700 : Colors.red.shade700,
@@ -11380,8 +11447,13 @@ class _RecurringTransactionsScreenState extends State<RecurringTransactionsScree
                 ),
             ],
           ),
-          trailing: Text(
-            ltr(t.type == TxType.income ? '+' : '-') + formatMoney(t.amount, currencyOf(t.accountId)),
+          // A series' payment in another currency: at the rate of its next
+          // (or last) payment's day.
+          trailing: TxAmount(
+            t: t,
+            accounts: accounts,
+            on: next ?? _lastPayment(t),
+            text: ltr(t.type == TxType.income ? '+' : '-') + formatMoney(t.amount, currencyOf(t.accountId)),
             style: TextStyle(
               fontWeight: FontWeight.bold,
               color: t.type == TxType.income ? Colors.green.shade700 : Colors.red.shade700,
@@ -11564,11 +11636,17 @@ class _UpcomingPaymentsScreenState extends State<UpcomingPaymentsScreen> {
     // (it's listed, but not added up); for one account it's money leaving.
     bool countsAsSpending(TxOccurrence e) =>
         e.t.type == TxType.expense && (accountFilter != null || !e.t.categoryId.startsWith('_transfer'));
+    // In the chosen account's currency, or all in the main one (another
+    // currency at the rate of its latest transfer by the payment's day).
+    final rates = CurrencyRates.of(accounts);
+    double? amountOf(TxOccurrence e) =>
+        accountFilter != null ? e.t.amount : rates.amountToMain(e.t.amount, e.t.accountId, e.date);
     final totalsByCurrency = <String, double>{};
     for (final e in entries) {
       if (!countsAsSpending(e)) continue;
-      final cur = currencyOf(e.t.accountId);
-      totalsByCurrency[cur] = (totalsByCurrency[cur] ?? 0) + e.t.amount;
+      final amount = amountOf(e);
+      if (amount == null) continue;
+      totalsByCurrency[currency] = (totalsByCurrency[currency] ?? 0) + amount;
     }
 
     // Lookahead chart: not-yet-due expenses per calendar month, by the same
@@ -11593,10 +11671,10 @@ class _UpcomingPaymentsScreenState extends State<UpcomingPaymentsScreen> {
           .where((e) =>
               countsAsSpending(e) &&
               notYetDue(e) &&
-              (accountFilter != null ? e.t.accountId == accountFilter : currencyOf(e.t.accountId) == currency) &&
+              (accountFilter == null || e.t.accountId == accountFilter) &&
               !e.date.isBefore(cm.start) &&
               !e.date.isAfter(cm.end))
-          .fold(0.0, (s, e) => s + e.t.amount);
+          .fold(0.0, (s, e) => s + (amountOf(e) ?? 0));
       chartMonths.add((month: cm, expense: total));
     }
     final maxChart = chartMonths.fold(0.0, (m, c) => c.expense > m ? c.expense : m);
@@ -11855,8 +11933,11 @@ class _UpcomingPaymentsScreenState extends State<UpcomingPaymentsScreen> {
               ),
           ],
         ),
-        trailing: Text(
-          ltr(e.t.type == TxType.income ? '+' : '-') + formatMoney(e.t.amount, currencyOf(e.t.accountId)),
+        trailing: TxAmount(
+          t: e.t,
+          accounts: accounts,
+          on: e.date,
+          text: ltr(e.t.type == TxType.income ? '+' : '-') + formatMoney(e.t.amount, currencyOf(e.t.accountId)),
           style: TextStyle(
             fontWeight: FontWeight.bold,
             color: e.t.type == TxType.income ? Colors.green.shade700 : Colors.red.shade700,
@@ -11899,6 +11980,7 @@ class _UpcomingPaymentsScreenState extends State<UpcomingPaymentsScreen> {
                 icon: last != null ? Icons.flag : iconForCategory(cat ?? Category(id: e.t.categoryId, name: '', type: e.t.type), categories),
                 account: accounts.where((a) => a.id == e.t.accountId).firstOrNull?.name ?? '',
                 currency: currencyOf(e.t.accountId),
+                equivalent: mainEquivalent(e.t, accounts, on: e.date),
                 badge: [
                   daysLeft == 0 ? loc('امروز') : locf('{0} روز دیگر', [persianDigits('$daysLeft')]),
                   if (last != null)
@@ -12001,8 +12083,10 @@ class _AffectedTransactionsScreenState extends State<AffectedTransactionsScreen>
                             maxLines: 2,
                             overflow: TextOverflow.ellipsis,
                           ),
-                          trailing: Text(
-                            ltr(t.type == TxType.income ? '+' : '-') + formatMoney(t.amount, currencyOf(t.accountId)),
+                          trailing: TxAmount(
+                            t: t,
+                            accounts: accounts,
+                            text: ltr(t.type == TxType.income ? '+' : '-') + formatMoney(t.amount, currencyOf(t.accountId)),
                             style: TextStyle(
                               fontWeight: FontWeight.bold,
                               color: t.type == TxType.income ? Colors.green.shade700 : Colors.red.shade700,
@@ -12273,18 +12357,21 @@ class _SavingsSuggestionScreenState extends State<SavingsSuggestionScreen> {
   /// month.
   ({double income, double expense}) _averages(int months) {
     final now = DateTime.now();
+    // Other currencies at their transfers' rate (an unknown one: left out).
+    final rates = CurrencyRates.of(accounts);
     double income = 0, expense = 0;
     for (var i = 1; i <= months; i++) {
       // Months of the calendar chosen in settings.
       final cm = calendarMonthOf(now, -i);
       for (final t in tx) {
-        if (currencyOf(t.accountId) != primaryCurrency) continue;
         if (t.categoryId == '_transfer_out_' || t.categoryId == '_transfer_in_') continue;
         if (t.date.isBefore(cm.start) || t.date.isAfter(cm.end)) continue;
+        final amount = rates.toMain(t);
+        if (amount == null) continue;
         if (t.type == TxType.income) {
-          income += t.amount;
+          income += amount;
         } else {
-          expense += t.amount;
+          expense += amount;
         }
       }
     }
@@ -12533,8 +12620,6 @@ class _NetWorthScreenState extends State<NetWorthScreen> {
   bool loading = true;
   List<Account> accounts = [];
   List<Transaction> tx = [];
-  String baseCurrency = 'IRT';
-  Map<String, double> rates = {};
 
   @override
   void initState() {
@@ -12548,23 +12633,15 @@ class _NetWorthScreenState extends State<NetWorthScreen> {
     // Due payments of recurring transactions count too (only the first
     // payment of a series is stored).
     tx = [...tx, ...dueRecurringPayments(tx)];
-    final storedBase = await Store.loadBaseCurrency();
-    baseCurrency = storedBase ?? (accounts.isNotEmpty ? accounts.first.currency : 'IRT');
-    rates = await Store.loadExchangeRates();
-    setState(() => loading = false);
+    if (mounted) setState(() => loading = false);
   }
 
-  double _rateFor(String currency) {
-    if (currency == baseCurrency) return 1.0;
-    final stored = rates[currency];
-    if (stored != null) return stored;
-    // 1 Toman = 10 Rial, so no manual rate is needed between the two.
-    if (baseCurrency == 'IRR' && currency == 'IRT') return 10.0;
-    if (baseCurrency == 'IRT' && currency == 'IRR') return 0.1;
-    return 1.0;
-  }
-
+  /// Everything together on [endOfMonth], in the main account's currency:
+  /// each account in another currency at the rate of the latest transfer
+  /// between the two by that day (see [CurrencyRates]); one whose rate isn't
+  /// known is left out.
   double _netWorthAt(DateTime endOfMonth) {
+    final rates = CurrencyRates.of(accounts);
     var total = 0.0;
     for (final a in accounts) {
       var balance = a.initialBalance;
@@ -12573,80 +12650,9 @@ class _NetWorthScreenState extends State<NetWorthScreen> {
         if (t.date.isAfter(endOfMonth)) continue;
         balance += t.type == TxType.income ? t.amount : -t.amount;
       }
-      total += balance * _rateFor(a.currency);
+      total += rates.amountToMain(balance, a.id, endOfMonth) ?? 0;
     }
     return total;
-  }
-
-  Set<String> get _nonBaseCurrencies => accounts.map((a) => a.currency).where((c) => c != baseCurrency).toSet();
-
-  Future<void> _editSettings() async {
-    String localBase = baseCurrency;
-    final ctrls = <String, TextEditingController>{
-      for (final c in accounts.map((a) => a.currency).toSet())
-        if (c != localBase) c: TextEditingController(text: rates[c]?.toString() ?? '1'),
-    };
-    final result = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => StatefulBuilder(builder: (ctx, setLocal) {
-        // rebuild controllers if base currency changes inside the dialog
-        for (final c in accounts.map((a) => a.currency).toSet()) {
-          if (c != localBase && !ctrls.containsKey(c)) {
-            ctrls[c] = TextEditingController(text: rates[c]?.toString() ?? '1');
-          }
-        }
-        return AlertDialog(
-          title: Text(loc('ارز مرجع و نرخ تبدیل')),
-          content: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                DropdownButtonFormField<String>(
-                  initialValue: localBase,
-                  decoration: InputDecoration(labelText: loc('ارز مرجع')),
-                  items: kCurrencies.map((c) => DropdownMenuItem(value: c, child: Text(currencyLabel(c)))).toList(),
-                  onChanged: (v) => setLocal(() => localBase = v ?? localBase),
-                ),
-                const SizedBox(height: 12),
-                if (ctrls.isEmpty)
-                  Text(loc('حساب دیگری با ارز متفاوت نداری.'), style: const TextStyle(fontSize: 12, color: Colors.grey))
-                else ...[
-                  Text(loc('نرخ تبدیل هر واحد به ارز مرجع:'), style: const TextStyle(fontSize: 12, color: Colors.grey)),
-                  const SizedBox(height: 8),
-                  ...ctrls.entries
-                      .where((e) => e.key != localBase)
-                      .map((e) => Padding(
-                            padding: const EdgeInsets.only(bottom: 8),
-                            child: TextField(
-                              controller: e.value,
-                              keyboardType: const TextInputType.numberWithOptions(decimal: true), inputFormatters: const [AmountInputFormatter()],
-                              decoration: InputDecoration(labelText: locf('۱ {0} = ? {1}', [(currencyLabel(e.key)), (currencyLabel(localBase))]), isDense: true),
-                            ),
-                          )),
-                ],
-              ],
-            ),
-          ),
-          actions: [
-            TextButton(onPressed: () => Navigator.pop(ctx, false), child: Text(tr('cancel'))),
-            FilledButton(onPressed: () => Navigator.pop(ctx, true), child: Text(tr('save'))),
-          ],
-        );
-      }),
-    );
-    if (result != true) return;
-    final newRates = <String, double>{};
-    for (final entry in ctrls.entries) {
-      if (entry.key == localBase) continue;
-      final v = parseAmount(entry.value.text);
-      if (v != null && v > 0) newRates[entry.key] = v;
-    }
-    baseCurrency = localBase;
-    rates = newRates;
-    await Store.saveBaseCurrency(baseCurrency);
-    await Store.saveExchangeRates(rates);
-    setState(() {});
   }
 
   @override
@@ -12663,15 +12669,14 @@ class _NetWorthScreenState extends State<NetWorthScreen> {
     }
     final maxVal = months.fold(0.0, (mx, e) => e.value.abs() > mx ? e.value.abs() : mx);
     final current = months.isEmpty ? 0.0 : months.last.value;
-    final missingRates = _nonBaseCurrencies.where((c) => !rates.containsKey(c)).toList();
+    final mainCurrency = mainCurrencyOf(accounts);
+    final rates = CurrencyRates.of(accounts);
+    final unknown = [for (final a in accounts) if (a.currency != mainCurrency && rates.rateFor(a.id, today) == null) a];
 
     return Scaffold(
       appBar: AppBar(
         title: Text(loc('روند ارزش خالص دارایی')),
-        actions: [
-          guideButton(context, loc('روند ارزش خالص دارایی'), netWorthGuide),
-          IconButton(icon: const Icon(Icons.settings_outlined), onPressed: _editSettings),
-        ],
+        actions: [guideButton(context, loc('روند ارزش خالص دارایی'), netWorthGuide)],
       ),
       body: ListView(
         padding: const EdgeInsets.all(16),
@@ -12682,35 +12687,20 @@ class _NetWorthScreenState extends State<NetWorthScreen> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(locf('ارزش خالص فعلی (تقریبی، بر اساس {0})', [(currencyLabel(baseCurrency))]), style: TextStyle(fontSize: 12, color: Colors.grey.shade600)),
+                  Text(locf('ارزش خالص فعلی (تقریبی، بر اساس {0})', [(currencyLabel(mainCurrency))]), style: TextStyle(fontSize: 12, color: Colors.grey.shade600)),
                   const SizedBox(height: 4),
                   Text(
-                    ltr(formatMoney(current, baseCurrency)),
+                    ltr(formatMoney(current, mainCurrency)),
                     style: TextStyle(fontSize: 24, fontWeight: FontWeight.bold, color: current >= 0 ? Colors.green.shade700 : Colors.red.shade700),
                   ),
                 ],
               ),
             ),
           ),
-          if (missingRates.isNotEmpty)
-            Padding(
-              padding: const EdgeInsets.only(top: 8),
-              child: InkWell(
-                onTap: _editSettings,
-                child: Row(
-                  children: [
-                    const Icon(Icons.info_outline, size: 14, color: Colors.grey),
-                    const SizedBox(width: 6),
-                    Expanded(
-                      child: Text(
-                        locf('برای {0} نرخ تبدیل تنظیم نشده (فعلاً ۱:۱ حساب شده). برای تنظیم بزن.', [(missingRates.join(loc('، ')))]),
-                        style: const TextStyle(fontSize: 11, color: Colors.grey, decoration: TextDecoration.underline),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
+          if (unknown.isNotEmpty) ...[
+            const SizedBox(height: 8),
+            UnknownRatesNotice(accounts: unknown, mainCurrency: mainCurrency, onChanged: _load),
+          ],
           const SizedBox(height: 16),
           Card(
             child: Padding(
@@ -16894,6 +16884,7 @@ class _AllTransactionsScreenState extends State<AllTransactionsScreen> {
                                     icon: iconForCategory(cat ?? Category(id: e.t.categoryId, name: '', type: e.t.type), categories),
                                     account: accounts.where((a) => a.id == e.t.accountId).firstOrNull?.name ?? '',
                                     currency: currencyOf(e.t.accountId),
+                                    equivalent: mainEquivalent(e.t, accounts, on: e.date),
                                     showAccount: showAccount,
                                     onTap: () => _openEditor(e.t),
                                   );
@@ -16940,8 +16931,11 @@ class _AllTransactionsScreenState extends State<AllTransactionsScreen> {
                               if (t.isRecurring) installmentLine(t, e.date),
                             ],
                           ),
-                          trailing: Text(
-                            ltr(t.type == TxType.income ? '+' : '-') + formatMoney(t.amount, currencyOf(t.accountId)),
+                          trailing: TxAmount(
+                            t: t,
+                            accounts: accounts,
+                            on: e.date,
+                            text: ltr(t.type == TxType.income ? '+' : '-') + formatMoney(t.amount, currencyOf(t.accountId)),
                             style: TextStyle(
                               fontWeight: FontWeight.bold,
                               color: t.type == TxType.income ? Colors.green.shade700 : Colors.red.shade700,
@@ -17135,8 +17129,10 @@ class ReportTransactionsScreen extends StatelessWidget {
                         if (t.isRecurring) installmentLine(t, t.date),
                       ],
                     ),
-                    trailing: Text(
-                      ltr(t.type == TxType.income ? '+' : '-') + formatMoney(t.amount, cur(t.accountId)),
+                    trailing: TxAmount(
+                      t: t,
+                      accounts: accounts,
+                      text: ltr(t.type == TxType.income ? '+' : '-') + formatMoney(t.amount, cur(t.accountId)),
                       style: TextStyle(fontWeight: FontWeight.bold, color: t.type == TxType.income ? Colors.green.shade700 : Colors.red.shade700),
                     ),
                     onTap: () async {
@@ -17214,6 +17210,8 @@ Map<String, int> categoryColorSlots(
   List<Category> categories,
   bool Function(Transaction t) counts, {
   String Function(Transaction t)? groupOf,
+  // Amounts in one currency (others converted); [Transaction.amount] if not given.
+  double Function(Transaction t)? amountOf,
 }) {
   final now = DateTime.now();
   final since = now.subtract(const Duration(days: 365));
@@ -17222,7 +17220,7 @@ Map<String, int> categoryColorSlots(
     if (t.type != TxType.expense || t.categoryId.startsWith('_transfer')) continue;
     if (t.date.isBefore(since) || t.date.isAfter(now) || !counts(t)) continue;
     final id = groupOf?.call(t) ?? topCategoryId(t.categoryId, categories);
-    totals[id] = (totals[id] ?? 0) + t.amount;
+    totals[id] = (totals[id] ?? 0) + (amountOf?.call(t) ?? t.amount);
   }
   final ranked = totals.entries.toList()..sort((a, b) => b.value.compareTo(a.value));
   return {for (var i = 0; i < ranked.length && i < ChartColors.slots; i++) ranked[i].key: i};
@@ -17554,9 +17552,13 @@ class MonthColumns extends StatelessWidget {
 Color Function(String categoryId) categoryColorsOf(
     BuildContext context, List<Transaction> confirmed, List<Category> categories, List<Account> accounts) {
   final colors = ChartColors.of(context);
-  final main = mainCurrencyOf(accounts);
-  String currencyOf(String accountId) => accounts.where((a) => a.id == accountId).firstOrNull?.currency ?? 'IRT';
-  final slots = categoryColorSlots([...confirmed, ...dueRecurringPayments(confirmed)], categories, (t) => currencyOf(t.accountId) == main);
+  final rates = CurrencyRates.of(accounts);
+  final slots = categoryColorSlots(
+    [...confirmed, ...dueRecurringPayments(confirmed)],
+    categories,
+    (t) => rates.toMain(t) != null,
+    amountOf: (t) => rates.toMain(t) ?? 0,
+  );
   return (id) => slots[id] == null ? colors.other : colors.slot(slots[id]!);
 }
 
@@ -18404,13 +18406,23 @@ class _ReportsScreenState extends State<ReportsScreen> {
   /// shows them).
   bool get _filterHasChildren => categoryFilter != null && categories.any((c) => c.parentId == categoryFilter);
 
+  /// [t]'s amount as this report adds it up: with an account chosen, in its
+  /// own currency; across all accounts in the main currency (another one at
+  /// the rate of its latest transfer, see [CurrencyRates]). Null when it
+  /// doesn't count: its rate isn't known.
+  double? _amountOf(Transaction t) {
+    if (accountFilter != null) return t.accountId == accountFilter ? t.amount : null;
+    return CurrencyRates.of(accounts).toMain(t);
+  }
+
   Map<Category, double> _expenseByGroup(List<Transaction> list, String currency, Map<String, Category> byId) {
     final map = <String, double>{};
     for (final t in list) {
       if (t.type != TxType.expense) continue;
-      if (currencyOf(t.accountId) != currency) continue;
+      final amount = _amountOf(t);
+      if (amount == null) continue;
       final key = _breakdownKey(t.categoryId, byId);
-      map[key] = (map[key] ?? 0) + t.amount;
+      map[key] = (map[key] ?? 0) + amount;
     }
     final result = <Category, double>{};
     map.forEach((id, amount) {
@@ -18426,9 +18438,10 @@ class _ReportsScreenState extends State<ReportsScreen> {
     final map = <String, double>{};
     for (final t in list) {
       if (t.type != TxType.expense) continue;
-      if (currencyOf(t.accountId) != currency) continue;
+      final amount = _amountOf(t);
+      if (amount == null) continue;
       final key = t.merchant.trim().isEmpty ? loc('بدون‌نام') : t.merchant.trim();
-      map[key] = (map[key] ?? 0) + t.amount;
+      map[key] = (map[key] ?? 0) + amount;
     }
     return map;
   }
@@ -18566,13 +18579,14 @@ class _ReportsScreenState extends State<ReportsScreen> {
       if (!t.date.isBefore(todayEnd)) continue; // only what happened
       final m = _monthIndex(t.date);
       if (m < oldest) oldest = m;
-      if (!_matchesFilters(t) || currencyOf(t.accountId) != currency) continue;
+      final amount = _matchesFilters(t) ? _amountOf(t) : null;
+      if (amount == null) continue;
       final i = m - first;
       if (i < 0 || i >= count) continue;
       if (t.type == TxType.income) {
-        income[i] += t.amount;
+        income[i] += amount;
       } else {
-        expense[i] += t.amount;
+        expense[i] += amount;
       }
     }
     final showIncome = typeFilter != TxType.expense;
@@ -18739,14 +18753,13 @@ class _ReportsScreenState extends State<ReportsScreen> {
     final prevRange = _previousRange;
     final prevTx = _inRange(prevRange);
 
-    // Primary currency for this report = most common currency among the
-    // filtered accounts (or the filtered account itself, if one is chosen).
+    // The report's currency: the chosen account's, or the main account's
+    // (other currencies converted, see [_amountOf]).
     final primaryCurrency = accountFilter != null ? currencyOf(accountFilter!) : mainCurrencyOf(accounts);
     String money(double v) => formatMoney(v, primaryCurrency);
 
-    double sumFor(List<Transaction> list, TxType type) => list
-        .where((t) => t.type == type && currencyOf(t.accountId) == primaryCurrency)
-        .fold(0.0, (s, t) => s + t.amount);
+    double sumFor(List<Transaction> list, TxType type) =>
+        list.where((t) => t.type == type).fold(0.0, (s, t) => s + (_amountOf(t) ?? 0));
 
     final curIncome = sumFor(currentTx, TxType.income);
     final curExpense = sumFor(currentTx, TxType.expense);
@@ -18765,8 +18778,9 @@ class _ReportsScreenState extends State<ReportsScreen> {
     final slots = categoryColorSlots(
       tx,
       categories,
-      (t) => currencyOf(t.accountId) == primaryCurrency && (filter == null || categoryMatchesFilter(t.categoryId, filter, categories)),
+      (t) => _amountOf(t) != null && (filter == null || categoryMatchesFilter(t.categoryId, filter, categories)),
       groupOf: filter == null ? null : (t) => _breakdownKey(t.categoryId, byId),
+      amountOf: (t) => _amountOf(t) ?? 0,
     );
     Color colorOf(Category c) => slots[c.id] == null ? colors.other : colors.slot(slots[c.id]!);
     // What is filed on the picked category itself, next to its subcategories.
@@ -18797,7 +18811,7 @@ class _ReportsScreenState extends State<ReportsScreen> {
 
     String? before(double prev, double cur) => prev == 0 && cur == 0 ? null : locf('دوره‌ی قبل: {0}', [money(prev)]);
     List<Transaction> ofType(TxType? type) =>
-        currentTx.where((t) => (type == null || t.type == type) && currencyOf(t.accountId) == primaryCurrency).toList();
+        currentTx.where((t) => (type == null || t.type == type) && _amountOf(t) != null).toList();
 
     Widget incomeTile() => StatTile(
           icon: Icons.arrow_downward_rounded,
@@ -18875,7 +18889,7 @@ class _ReportsScreenState extends State<ReportsScreen> {
                 groupName(e.key),
                 currentTx
                     .where((t) =>
-                        t.type == TxType.expense && currencyOf(t.accountId) == primaryCurrency && _breakdownKey(t.categoryId, byId) == e.key.id)
+                        t.type == TxType.expense && _amountOf(t) != null && _breakdownKey(t.categoryId, byId) == e.key.id)
                     .toList(),
               ),
             ),
@@ -18907,7 +18921,7 @@ class _ReportsScreenState extends State<ReportsScreen> {
                 currentTx
                     .where((t) =>
                         t.type == TxType.expense &&
-                        currencyOf(t.accountId) == primaryCurrency &&
+                        _amountOf(t) != null &&
                         (t.merchant.trim().isEmpty ? loc('بدون‌نام') : t.merchant.trim()) == e.key)
                     .toList(),
               ),
@@ -19017,6 +19031,12 @@ class _ReportsScreenState extends State<ReportsScreen> {
           ),
           const SizedBox(height: 12),
           dropdowns,
+          // Accounts in another currency whose rate isn't known: left out.
+          if (accountFilter == null)
+            if (CurrencyRates.of(accounts).unknownIn(currentTx) case final unknown when unknown.isNotEmpty) ...[
+              const SizedBox(height: 12),
+              UnknownRatesNotice(accounts: unknown, mainCurrency: mainCurrencyOf(accounts), onChanged: _load),
+            ],
           const SizedBox(height: 20),
           // On a wide computer window the summary (with the months) and the
           // breakdown side by side.
@@ -19140,6 +19160,9 @@ class _ForecastScreenState extends State<ForecastScreen> {
     final thisMonth = _yearMonth(today)[1];
     // Expenses only - money moved between own accounts isn't spending.
     bool isSpending(Transaction t) => t.type == TxType.expense && !t.categoryId.startsWith('_transfer');
+    // In the main currency: another one at its transfers' rate (unknown: left out).
+    final rates = CurrencyRates.of(accounts);
+    double? inMain(Transaction t) => rates.toMain(t);
 
     // For each month of the year: the past years in which it is over and had
     // spending, and its total in each of them. A month still in progress
@@ -19151,8 +19174,9 @@ class _ForecastScreenState extends State<ForecastScreen> {
       if (!calendarMonthOf(t.date).end.isBefore(today)) continue;
       final ym = _yearMonth(t.date);
       years[ym[1]]!.add(ym[0]);
-      if (currencyOf(t.accountId) != currency) continue;
-      totals[ym[1]]![ym[0]] = (totals[ym[1]]![ym[0]] ?? 0) + t.amount;
+      final amount = inMain(t);
+      if (amount == null) continue;
+      totals[ym[1]]![ym[0]] = (totals[ym[1]]![ym[0]] ?? 0) + amount;
     }
     final averages = [
       for (var m = 1; m <= 12; m++) years[m]!.isEmpty ? 0.0 : totals[m]!.values.fold(0.0, (a, b) => a + b) / years[m]!.length,
@@ -19165,12 +19189,13 @@ class _ForecastScreenState extends State<ForecastScreen> {
     // The chosen month's average per top-level category.
     final categorySums = <String, double>{};
     for (final t in tx) {
-      if (!isSpending(t) || currencyOf(t.accountId) != currency) continue;
+      final amount = isSpending(t) ? inMain(t) : null;
+      if (amount == null) continue;
       final ym = _yearMonth(t.date);
       if (ym[1] != targetMonth || !selYears.contains(ym[0])) continue;
       if (!calendarMonthOf(t.date).end.isBefore(today)) continue;
       final key = topCategoryId(t.categoryId, categories);
-      categorySums[key] = (categorySums[key] ?? 0) + t.amount;
+      categorySums[key] = (categorySums[key] ?? 0) + amount;
     }
     final categoryAvg = {for (final e in categorySums.entries) e.key: e.value / max(1, selYears.length)};
 
@@ -19182,28 +19207,30 @@ class _ForecastScreenState extends State<ForecastScreen> {
     if (isCurrent) {
       final month = calendarMonthOf(today);
       for (final t in tx) {
-        if (!isSpending(t) || currencyOf(t.accountId) != currency) continue;
+        final amount = isSpending(t) ? inMain(t) : null;
+        if (amount == null) continue;
         // Up to today: a future-dated transaction hasn't been spent yet.
         if (t.date.isBefore(month.start) || t.date.isAfter(today)) continue;
-        spentSoFar += t.amount;
+        spentSoFar += amount;
         final key = topCategoryId(t.categoryId, categories);
-        spentByCategory[key] = (spentByCategory[key] ?? 0) + t.amount;
+        spentByCategory[key] = (spentByCategory[key] ?? 0) + amount;
       }
       if (selYears.isNotEmpty) {
         final day = _dayOfMonth(today);
         var sum = 0.0;
         for (final t in tx) {
-          if (!isSpending(t) || currencyOf(t.accountId) != currency) continue;
+          final amount = isSpending(t) ? inMain(t) : null;
+          if (amount == null) continue;
           final ym = _yearMonth(t.date);
           if (ym[1] != targetMonth || !selYears.contains(ym[0]) || _dayOfMonth(t.date) > day) continue;
-          sum += t.amount;
+          sum += amount;
         }
         avgToDay = sum / selYears.length;
       }
     }
 
     // Each category keeps the color it has in the reports.
-    final slots = categoryColorSlots(tx, categories, (t) => currencyOf(t.accountId) == currency);
+    final slots = categoryColorSlots(tx, categories, (t) => inMain(t) != null, amountOf: (t) => inMain(t) ?? 0);
     Color colorOf(String id) => slots[id] == null ? colors.other : colors.slot(slots[id]!);
     Category categoryOf(String id) =>
         categories.where((c) => c.id == id).firstOrNull ?? Category(id: id, name: loc('بدون‌دسته'), type: TxType.expense);
@@ -19532,8 +19559,11 @@ class _MonthCalendarScreenState extends State<MonthCalendarScreen> {
                               if (t.isRecurring) installmentLine(t, e.date),
                             ],
                           ),
-                          trailing: Text(
-                            ltr(t.type == TxType.income ? '+' : '-') + formatMoney(t.amount, currencyOf(t.accountId)),
+                          trailing: TxAmount(
+                            t: t,
+                            accounts: accounts,
+                            on: e.date,
+                            text: ltr(t.type == TxType.income ? '+' : '-') + formatMoney(t.amount, currencyOf(t.accountId)),
                             style: TextStyle(
                               fontWeight: FontWeight.bold,
                               color: t.type == TxType.income ? Colors.green.shade700 : Colors.red.shade700,
@@ -19608,19 +19638,24 @@ class _MonthCalendarScreenState extends State<MonthCalendarScreen> {
     final dayExpenseProjected = <int, double>{};
     // From the start of the shown month, so recurring payments that already
     // fell due this month are shown on their days too.
+    // With an account chosen, in its currency; otherwise in the main one
+    // (another currency at the rate of its latest transfer by that day).
+    final rates = CurrencyRates.of(accounts);
     for (final e in occurrencesWithRecurringProjections(tx, horizonDays: 400, from: cm.start)) {
-      if (accountFilter != null ? e.t.accountId != accountFilter : currencyOf(e.t.accountId) != currency) continue;
+      if (accountFilter != null && e.t.accountId != accountFilter) continue;
       if (e.date.isBefore(cm.start) || e.date.isAfter(cm.end)) continue;
       // Moving money between own accounts is neither income nor expense.
       if (e.t.categoryId.startsWith('_transfer')) continue;
+      final amount = accountFilter != null ? e.t.amount : rates.amountToMain(e.t.amount, e.t.accountId, e.date);
+      if (amount == null) continue;
       final notYetDue = e.date.isAfter(today);
       final d = dayOf(e.date);
       if (e.t.type == TxType.income) {
         final m = notYetDue ? dayIncomeProjected : dayIncome;
-        m[d] = (m[d] ?? 0) + e.t.amount;
+        m[d] = (m[d] ?? 0) + amount;
       } else {
         final m = notYetDue ? dayExpenseProjected : dayExpense;
-        m[d] = (m[d] ?? 0) + e.t.amount;
+        m[d] = (m[d] ?? 0) + amount;
       }
     }
 
@@ -21645,7 +21680,109 @@ class _TransactionDetailScreenState extends State<TransactionDetailScreen> {
   bool _changed = false;
 
   List<Category> get categories => widget.categories;
-  List<Account> get accounts => widget.accounts;
+
+  /// The accounts (again from storage once a day rate was set here).
+  late List<Account> accounts = widget.accounts;
+
+  /// The other leg of a transfer, if this is one.
+  Transaction? get _pairLeg {
+    if (!t.categoryId.startsWith('_transfer')) return null;
+    final id = t.id.endsWith('_out')
+        ? '${t.id.substring(0, t.id.length - 4)}_in'
+        : t.id.endsWith('_in')
+            ? '${t.id.substring(0, t.id.length - 3)}_out'
+            : null;
+    return id == null ? null : Store.savedTransaction(id);
+  }
+
+  /// The rows of an amount in another currency than the main one: the rate
+  /// it is converted at and where that comes from - tapping a transfer's rate
+  /// opens that transfer (to check or fix it), tapping a day rate (or a rate
+  /// not known) asks for it. For a transfer between two currencies: the
+  /// other side and the transfer's own rate instead.
+  List<Widget> _rateRows(BuildContext context) {
+    final rates = CurrencyRates.of(accounts);
+    final main = rates.main;
+    final pair = _pairLeg;
+    final own = accounts.where((a) => a.id == t.accountId).firstOrNull;
+    if (pair != null) {
+      final other = accounts.where((a) => a.id == pair.accountId).firstOrNull;
+      if (own == null || other == null || own.currency == other.currency || t.amount <= 0 || pair.amount <= 0) return const [];
+      final out = t.id.endsWith('_out') ? t : pair;
+      final into = identical(out, t) ? pair : t;
+      final from = identical(out, t) ? own : other, to = identical(out, t) ? other : own;
+      final String rate;
+      if (from.currency == main || to.currency == main) {
+        final foreign = from.currency == main ? to : from;
+        final mainLeg = from.currency == main ? out : into;
+        final foreignLeg = from.currency == main ? into : out;
+        rate = rates.rateLabel(foreign.currency, mainLeg.amount / foreignLeg.amount);
+      } else {
+        final v = into.amount / out.amount;
+        rate = locf('۱ {0} = {1} {2}', [currencyLabel(from.currency), ltr(formatAmountInput(v, maxDecimals: v >= 100 ? 0 : 6)), currencyLabel(to.currency)]);
+      }
+      return [
+        const Divider(height: 1),
+        _row(context, loc('حساب مقابل'), other.name),
+        const Divider(height: 1),
+        _row(context, loc('مبلغ در حساب مقابل'), ltr(formatMoney(pair.amount, other.currency))),
+        const Divider(height: 1),
+        _row(context, loc('نرخ این انتقال'), rate),
+      ];
+    }
+    if (own == null || own.currency == main) return const [];
+    final use = rates.rateFor(own.id, t.date);
+    if (use != null && use.fixed) return const [];
+    final point = use?.point;
+    final String value;
+    if (use == null) {
+      value = loc('معلوم نیست؛ برای وارد کردن نرخ بزنید');
+    } else if (point != null) {
+      final source = use.approximate ? locf('تقریبی، از اولین انتقال ({0})', [formatDate(point.day)]) : locf('از انتقال {0}', [formatDate(point.day)]);
+      value = '${rates.rateLabel(own.currency, use.perMain)}\n$source';
+    } else {
+      value = '${rates.rateLabel(own.currency, use.perMain)}\n${loc('نرخ روز حساب')}';
+    }
+    return [
+      const Divider(height: 1),
+      _linkRow(context, loc('نرخ تبدیل'), value, () async {
+        final bool changed;
+        if (point != null) {
+          changed = await openRateTransfer(context, point.transferId);
+        } else {
+          changed = await editDayRate(context, own, main) != null;
+          if (changed) accounts = await Store.loadAccounts();
+        }
+        if (changed && mounted) setState(() => _changed = true);
+      }),
+    ];
+  }
+
+  /// A row whose value can be tapped.
+  Widget _linkRow(BuildContext context, String label, String value, VoidCallback onTap) {
+    final scheme = Theme.of(context).colorScheme;
+    return InkWell(
+      onTap: onTap,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 6),
+        child: Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(label, style: TextStyle(color: Colors.grey.shade600, fontSize: 13)),
+            const SizedBox(width: 12),
+            Flexible(
+              child: Text(
+                value,
+                style: TextStyle(fontSize: 13, color: scheme.primary, decoration: TextDecoration.underline, decorationColor: scheme.primary),
+                textAlign: TextAlign.left,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
 
   String get _categoryName {
     final m = categories.where((c) => c.id == t.categoryId).toList();
@@ -21935,6 +22072,8 @@ class _TransactionDetailScreenState extends State<TransactionDetailScreen> {
                     color: t.type == TxType.income ? Colors.green.shade700 : Colors.red.shade700,
                   ),
                 ),
+                if (mainEquivalent(t, accounts) case final equivalent?)
+                  Text(equivalent, style: TextStyle(fontSize: 15, color: Theme.of(context).colorScheme.onSurfaceVariant)),
                 const SizedBox(height: 4),
                 Text(txMainTitle(t, _categoryName), style: Theme.of(context).textTheme.titleMedium),
               ],
@@ -21955,6 +22094,7 @@ class _TransactionDetailScreenState extends State<TransactionDetailScreen> {
                   _row(context, loc('حساب'), _accountName),
                   const Divider(height: 1),
                   _row(context, loc('تاریخ'), formatDate(t.date)),
+                  ..._rateRows(context),
                   if (returned.isNotEmpty) ...[
                     const Divider(height: 1),
                     _row(context, loc('کالای مرجوع‌شده'), [

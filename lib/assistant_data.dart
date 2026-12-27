@@ -257,14 +257,30 @@ String financialSummary(FinanceData d) {
   b.writeln();
   b.writeln('Accounts and their balances today:');
   var all = 0.0;
+  // Another currency at the rate of its latest transfer with the main one
+  // (or its day rate when it has none).
+  final rates = CurrencyRates.of(d.accounts);
+  final today = DateTime.now();
   for (final acc in d.accounts) {
     final bal = d.balanceOf(acc);
-    final inMain = acc.currency == cur ? bal : bal * acc.exchangeRateToMain;
-    all += inMain;
-    final rate = acc.currency == cur
-        ? ''
-        : ' ≈ ${a(inMain)} $cur (1 ${acc.currency} = ${plainAmount(acc.exchangeRateToMain, cur)} $cur'
-            '${acc.rateUpdatedAt == null ? ', rate never set' : ', rate set ${assistantDay(acc.rateUpdatedAt!)}'})';
+    final use = rates.rateFor(acc.id, today);
+    final inMain = use == null ? null : bal * use.perMain;
+    all += inMain ?? 0;
+    final String rate;
+    if (acc.currency == cur) {
+      rate = '';
+    } else if (use == null) {
+      rate = ' (no rate to $cur known: left out of the totals)';
+    } else {
+      final source = use.point != null
+          ? 'rate of the transfer of ${assistantDay(use.point!.day)}'
+          : use.fixed
+              ? 'fixed rate'
+              : acc.rateUpdatedAt == null
+                  ? 'day rate'
+                  : 'day rate set ${assistantDay(acc.rateUpdatedAt!)}';
+      rate = ' ≈ ${a(inMain!)} $cur (1 ${acc.currency} = ${plainAmount(use.perMain, cur)} $cur, $source)';
+    }
     b.writeln('- ${acc.name} (${_accountType(acc.type)}): ${plainAmount(bal, acc.currency)} ${acc.currency}$rate');
   }
   if (d.accounts.length > 1) b.writeln('All accounts together: ${a(all)} $cur');
